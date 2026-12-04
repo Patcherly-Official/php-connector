@@ -12,6 +12,17 @@ declare(strict_types=1);
 final class PatcherlySelfUpdate
 {
     private const DEFAULT_ARTIFACT_BASE = 'https://download.patcherly.com/connectors';
+    private const CONNECTOR_TYPE = 'php';
+    private const ARTIFACT_NAME = 'php-connector.zip';
+    /**
+     * Ed25519 release key. CI signs "patcherly-connector-v1\n{type}\n{version}\n{sha256}"
+     * with the offline private key, so neither the CDN nor the API can point this
+     * connector at a build the release key did not sign. Same key and message in the
+     * Python and Node.js connectors and .github/scripts/publish-connectors-r2.sh.
+     */
+    public const RELEASE_PUBLIC_KEY_B64 = 'ZWln6ImYcUqK6J4QoGHXWS5RsfnTTWNG2GTG5Ky+HR0=';
+    private const RELEASE_MESSAGE_PREFIX = 'patcherly-connector-v1';
+    private const SEMVER = '/^\d+\.\d+\.\d+$/';
     private const LAYOUT_MARKER = '.patcherly_install_layout';
     private const RATE_PATH = '.patcherly_update_last_attempt';
 
@@ -260,12 +271,69 @@ final class PatcherlySelfUpdate
     }
 
     /**
-     * Download, verify, and swap.
+     * Whether this PHP can verify release signatures (ext-sodium). Reported once per
+     * process on connector-status so Sites can show why remote update is unavailable.
+     */
+    public static function signatureSupported(): bool
+    {
+        static $supported = null;
+        if ($supported === null) {
+            $supported = function_exists('sodium_crypto_sign_verify_detached');
+        }
+        return $supported;
+    }
+
+    /**
+     * Reason to refuse this update intent, or null when it may be downloaded:
+     * it must name this connector's own archive, a strictly newer version and
+     * carry a valid release signature.
+     *
+     * @param array<string, mixed> $intent
+     */
+    public static function updateIntentRefusal(
+        array $intent,
+        string $currentVersion,
+        string $publicKeyB64 = self::RELEASE_PUBLIC_KEY_B64
+    ): ?string {
+        $desired = trim((string) ($intent['desired_version'] ?? ''));
+        $sha = strtolower(trim((string) ($intent['sha256'] ?? '')));
+        if (trim((string) ($intent['artifact'] ?? '')) !== self::ARTIFACT_NAME) {
+            return 'invalid_artifact';
+        }
+        $current = ltrim(trim($currentVersion), 'v');
+        if (!preg_match(self::SEMVER, $desired) || !preg_match(self::SEMVER, $current)) {
+            return 'invalid_version';
+        }
+        if (!version_compare($desired, $current, '>')) {
+            return 'not_newer';
+        }
+        $sigB64 = trim((string) ($intent['signature'] ?? ''));
+        if ($sigB64 === '') {
+            return 'unsigned_release';
+        }
+        if (!self::signatureSupported()) {
+            return 'signature_unsupported';
+        }
+        $sig = base64_decode($sigB64, true);
+        $key = base64_decode($publicKeyB64, true);
+        if (!is_string($sig) || strlen($sig) !== 64 || !is_string($key) || strlen($key) !== 32) {
+            return 'bad_signature';
+        }
+        $message = self::RELEASE_MESSAGE_PREFIX . "\n" . self::CONNECTOR_TYPE . "\n" . $desired . "\n" . $sha;
+        try {
+            return sodium_crypto_sign_verify_detached($sig, $message, $key) ? null : 'bad_signature';
+        } catch (\Throwable $exc) {
+            return 'bad_signature';
+        }
+    }
+
+    /**
+     * Download, verify, and swap. Refused before any download (see updateIntentRefusal).
      *
      * @param array<string, mixed> $intent
      * @return array{0: bool, 1: string, 2: ?string} [ok, reason_or_error, new_version]
      */
-    public static function applyArchiveUpdate(array $intent, ?string $installRoot = null): array
+    public static function applyArchiveUpdate(array $intent, string $currentVersion, ?string $installRoot = null): array
     {
         $root = $installRoot !== null ? $installRoot : self::defaultInstallRoot();
         $resolved = realpath($root);
@@ -285,10 +353,9 @@ final class PatcherlySelfUpdate
         if ($desired === '' || $sha === '' || $artifact === '') {
             return [false, 'invalid_intent', null];
         }
-        if (strpos($artifact, '..') !== false
-            || (isset($artifact[0]) && $artifact[0] === '/')
-            || strpos($artifact, '\\') !== false) {
-            return [false, 'invalid_artifact', null];
+        $refusal = self::updateIntentRefusal($intent, $currentVersion);
+        if ($refusal !== null) {
+            return [false, $refusal, null];
         }
 
         if (self::$swapBusy) {

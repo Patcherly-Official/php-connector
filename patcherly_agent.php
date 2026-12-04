@@ -331,6 +331,7 @@ class PHPAgent {
             if ($layout !== '') {
                 $params[] = 'install_layout=' . rawurlencode($layout);
             }
+            $params[] = 'update_signing=' . (PatcherlySelfUpdate::signatureSupported() ? 'ok' : 'unsupported');
             if (PatcherlySelfUpdate::preferAutoUpdateEnv()) {
                 $params[] = 'prefer_auto_update=1';
             }
@@ -2556,7 +2557,7 @@ class PHPAgent {
             return;
         }
         try {
-            [$ok, $reason, $version] = PatcherlySelfUpdate::applyArchiveUpdate($intent);
+            [$ok, $reason, $version] = PatcherlySelfUpdate::applyArchiveUpdate($intent, PATCHERLY_CONNECTOR_VERSION);
             $this->reportConnectorUpdate(
                 $ok,
                 $version,
