@@ -76,6 +76,9 @@ function loadEnvFile() {
 loadEnvFile();
 
 class PHPAgent {
+    /** One-time log history summary sent (or not wanted) for this run. */
+    private bool $historySummaryDone = false;
+
     /**
      * v1.47 log-path policy: connector-side allow-list of root prefixes.
      * Mirrors a strict subset of server/app/core/log_path_policy.py.
@@ -2479,6 +2482,7 @@ class PHPAgent {
                 if (!empty($j['log_readiness_pending'])) {
                     $this->maybeReportLogReadiness();
                 }
+                $this->maybeSendHistorySummary();
             }
         } catch (\Throwable $e) {
             // Non-critical
@@ -2543,6 +2547,61 @@ class PHPAgent {
             // Non-critical
         } finally {
             $this->logReadinessInflight = false;
+        }
+    }
+
+    /**
+     * One-time log history summary for the dashboard first-run setup: asks the
+     * API whether to scan, reads the end of each monitored log, groups the error
+     * lines of the last days (sanitized) and sends one summary. Never ingested as
+     * errors. The API answers scan=false once a summary exists.
+     */
+    private function maybeSendHistorySummary(): void
+    {
+        if ($this->historySummaryDone || !$this->targetId) {
+            return;
+        }
+        try {
+            $base = PatcherlyApiPaths::appPath('targets', (string) $this->targetId, 'history-summary');
+            [$raw, $code] = $this->sendSignedWithStatus('GET', $base . '/request');
+            if ($code === 404) {
+                $this->historySummaryDone = true;
+                return;
+            }
+            $req = $code === 200 && is_string($raw) ? json_decode($raw, true) : null;
+            if (!is_array($req)) {
+                return;
+            }
+            if (empty($req['scan'])) {
+                $this->historySummaryDone = true;
+                return;
+            }
+            require_once __DIR__ . '/lib/history_summary.php';
+            require_once __DIR__ . '/sanitizer.php';
+            $paths = array_values(array_filter($this->monitoredLogPaths(), static function ($p) {
+                return is_string($p) && is_readable($p);
+            }));
+            $budget = $paths ? intdiv(max(1, (int) ($req['max_bytes'] ?? 2097152)), count($paths)) : 0;
+            $events = [];
+            foreach ($paths as $path) {
+                $lines = [];
+                foreach (preg_split("/\r\n|\n|\r/", patcherly_shared_history_read_tail($path, $budget)) ?: [] as $line) {
+                    foreach ($this->splitLogOccurrences((string) $line) as $occurrence) {
+                        $lines[] = $occurrence . "\n";
+                    }
+                }
+                foreach ($this->extractErrorEvents($lines) as $event) {
+                    $events[] = \Patcherly\Connector\Sanitizer::sanitizeLogLineForIngest($event);
+                }
+            }
+            $windowDays = max(1, (int) ($req['window_days'] ?? 30));
+            $groups = patcherly_shared_history_group_events($events, time() - $windowDays * 86400, (int) ($req['max_groups'] ?? 200));
+            [, $postCode] = $this->sendSignedWithStatus('POST', $base, ['window_days' => $windowDays, 'groups' => $groups]);
+            if (($postCode >= 200 && $postCode < 300) || $postCode === 404 || $postCode === 409) {
+                $this->historySummaryDone = true;
+            }
+        } catch (\Throwable $e) {
+            // Non-critical: retried on the next connector-status poll.
         }
     }
 
