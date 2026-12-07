@@ -2482,6 +2482,10 @@ class PHPAgent {
                 if (!empty($j['log_readiness_pending'])) {
                     $this->maybeReportLogReadiness();
                 }
+                // Dashboard "Request refresh": re-collect site context now (the upload clears the request).
+                if (!empty($j['context_refresh_requested'])) {
+                    $this->collectAndUploadContext(true);
+                }
                 $this->maybeSendHistorySummary();
             }
         } catch (\Throwable $e) {
