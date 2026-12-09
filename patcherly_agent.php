@@ -84,7 +84,7 @@ class PHPAgent {
      * Mirrors a strict subset of server/app/core/log_path_policy.py.
      */
     private const ALLOWED_LOG_PATH_ROOTS = [
-        '/var/log/', '/srv/', '/opt/', '/home/', '/tmp/', '/app/',
+        '/var/log/', '/var/www/', '/srv/', '/opt/', '/home/', '/tmp/', '/app/',
         'logs/', 'log/', 'storage/logs/', 'app/logs/',
     ];
 
