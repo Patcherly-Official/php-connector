@@ -30,7 +30,8 @@ class Sanitizer
         // format `openssl pkcs8` exports for modern Ed25519/RSA/EC keys)
         // get redacted alongside OPENSSH / RSA / DSA / EC / ENCRYPTED
         // PRIVATE KEY blocks.
-        '/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/' => 'PRIVATE_KEY_REDACTED',
+        '/-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?!-----BEGIN )[\s\S])*?-----END [A-Z ]*PRIVATE KEY-----/'
+            => 'PRIVATE_KEY_REDACTED',
         '/(ssh-rsa|ssh-ed25519|ssh-dss|ecdsa-sha2-nistp(?:256|384|521))\s+AAAA[A-Za-z0-9+\/=\s]{40,}(?:\s+[^\s\n]+)?/' => 'SSH_PUBLIC_KEY_REDACTED',
     ];
 
