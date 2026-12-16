@@ -190,7 +190,7 @@ if (!function_exists('patcherly_shared_read_file_context_excerpt')) {
         $result = \Patcherly\Connector\Sanitizer::sanitizeSensitiveData($content);
         return [
             'content' => $result['sanitized_content'],
-            'redacted_ranges' => $result['redacted_lines'],
+            'redacted_ranges' => \Patcherly\Connector\Sanitizer::toAbsoluteRanges($result['redacted_lines'], $startLine),
             'start_line' => $startLine,
             'end_line' => $endLine,
             'total_lines' => $totalLines,

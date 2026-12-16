@@ -10,7 +10,12 @@ class QueueManager {
     private $dlqPath;
     private $allowedRoots = [];
     private const MAX_QUEUE_SIZE = 1000;
-    private const MAX_RETRIES = 5;
+    /** Longest wait between two tries of the same item. */
+    private const MAX_RETRY_WAIT_SECONDS = 300;
+    /** A report that could not be delivered for this long goes to the dead letter queue. */
+    private const GIVE_UP_AFTER_SECONDS = 3 * 24 * 3600;
+    /** Besides every 5xx: the API asks us to come back later (or to renew the token first). */
+    private const RETRY_STATUSES = [401, 408, 423, 425, 429];
     
     public function __construct($queuePath) {
         $configuredRoots = getenv('PATCHERLY_TARGET_ROOTS') ?: '';
@@ -148,6 +153,33 @@ class QueueManager {
         }
     }
 
+    /** Queue outcome for an ingest response status. */
+    public static function classifyIngestStatus(int $status): string {
+        if ($status >= 200 && $status < 300) {
+            return 'success';
+        }
+        if ($status === 409) {
+            return 'duplicate';
+        }
+        if ($status >= 500 || in_array($status, self::RETRY_STATUSES, true)) {
+            return 'server_error';
+        }
+        return 'client_error';
+    }
+
+    /** Payload for the next try, or null when it is time to give up. */
+    private static function scheduleRetry(array $payload, int $now): ?array {
+        $firstFailedAt = (int) ($payload['_first_failed_at'] ?? $now);
+        if ($now - $firstFailedAt >= self::GIVE_UP_AFTER_SECONDS) {
+            return null;
+        }
+        $retries = (int) ($payload['_retry_count'] ?? 0);
+        $payload['_first_failed_at'] = $firstFailedAt;
+        $payload['_retry_count'] = $retries + 1;
+        $payload['_next_retry_at'] = $now + min(self::MAX_RETRY_WAIT_SECONDS, 2 ** min($retries, 20));
+        return $payload;
+    }
+
     public function drainQueue(callable $processItem) : void {
         if (!file_exists($this->queuePath)) {
             return;
@@ -201,15 +233,6 @@ class QueueManager {
                     $payload = json_decode($line, true);
                     if (!is_array($payload)) continue;
                     
-                    // Extract retry count
-                    $retryCount = $payload['_retry_count'] ?? 0;
-                    if ($retryCount >= self::MAX_RETRIES) {
-                        // Move to dead letter queue
-                        echo "Payload exceeded max retries, moving to dead letter queue\n";
-                        $this->moveToDLQ($line);
-                        continue;
-                    }
-                    
                     // Check if it's time to retry
                     $nextRetry = $payload['_next_retry_at'] ?? 0;
                     if ($nextRetry > $now) {
@@ -218,23 +241,21 @@ class QueueManager {
                         continue;
                     }
                     
-                    // Process item
-                    $result = $processItem($payload);
-                    
-                    if ($result === true || $result === 'success') {
-                        // Success, don't re-add
+                    try {
+                        $result = $processItem($payload);
+                    } catch (\Throwable $e) {
+                        echo "Error draining queue item: {$e->getMessage()}, will retry\n";
+                        $result = 'server_error';
+                    }
+
+                    if ($result === true || $result === 'success' || $result === 'duplicate') {
                         continue;
-                    } elseif ($result === 'duplicate') {
-                        // Duplicate, skip
-                        continue;
-                    } elseif ($result === 'server_error') {
-                        // Server error, retry with backoff
-                        $payload['_retry_count'] = $retryCount + 1;
-                        $payload['_next_retry_at'] = $now + (2 ** $retryCount); // Exponential backoff
-                        $retryLater[] = json_encode($payload);
+                    }
+                    $retry = $result === 'server_error' ? self::scheduleRetry($payload, $now) : null;
+                    if ($retry !== null) {
+                        $retryLater[] = json_encode($retry);
                     } else {
-                        // Client error, move to DLQ
-                        echo "Client error, moving to dead letter queue\n";
+                        echo "Queue item cannot be delivered, moving to dead letter queue\n";
                         $this->moveToDLQ($line);
                     }
                     

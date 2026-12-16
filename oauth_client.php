@@ -138,6 +138,31 @@ if (!defined('PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES')) {
     define('PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES', 3);
 }
 
+if (!defined('PATCHERLY_OAUTH_HOLD_SECONDS')) {
+    define('PATCHERLY_OAUTH_HOLD_SECONDS', 3600);
+}
+
+if (!function_exists('patcherly_oauth_hold')) {
+    /**
+     * Stop calling the API with this refresh token for an hour: the API refused
+     * it (revoked, expired) or the site is disabled. Pairing again writes a new
+     * token, so it ends the hold at once. In memory, per process.
+     *
+     * @param bool $start true starts the hold, false only asks
+     * @return bool Whether the token is on hold
+     */
+    function patcherly_oauth_hold(?string $refreshToken, bool $start = false): bool
+    {
+        static $heldToken = null;
+        static $until = 0;
+        if ($start) {
+            $heldToken = $refreshToken;
+            $until = time() + (int) PATCHERLY_OAUTH_HOLD_SECONDS;
+        }
+        return $refreshToken !== null && $refreshToken === $heldToken && time() < $until;
+    }
+}
+
 if (!function_exists('patcherly_oauth_classify_refresh_failure')) {
     /** @param array<string,mixed>|null $body */
     function patcherly_oauth_classify_refresh_failure(?int $status = null, ?array $body = null, ?string $message = null): string
@@ -373,6 +398,7 @@ if (!function_exists('patcherly_oauth_ensure_fresh_token')) {
                     ? $e->refreshClass
                     : patcherly_oauth_classify_refresh_failure(null, null, $e->getMessage());
                 if ($klass === 'auth_death') {
+                    patcherly_oauth_hold($refresh, true);
                     patcherly_oauth_signal_disconnect_best_effort(
                         $apiBase,
                         $clientId,

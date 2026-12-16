@@ -795,21 +795,12 @@ class PatchApplicator {
             $lock->acquire();
             
             // Read original file
-            $originalLines = [];
-            if (file_exists($filePath)) {
-                $content = file_get_contents($filePath);
-                if ($content !== false) {
-                    $originalLines = explode("\n", $content);
-                    // Add newlines back
-                    $originalLines = array_map(function($line, $idx, $arr) use ($content) {
-                        if ($idx < count($arr) - 1 || substr($content, -1) === "\n") {
-                            return $line . "\n";
-                        }
-                        return $line;
-                    }, $originalLines, array_keys($originalLines), array_fill(0, count($originalLines), $originalLines));
-                }
+            $originalContent = file_exists($filePath) ? file_get_contents($filePath) : null;
+            if ($originalContent === false) {
+                throw new Exception('Cannot read file');
             }
-            
+            [$originalLines, $eol] = $this->splitKeepingEol((string) $originalContent);
+
             // Apply hunks (in reverse order to maintain line numbers)
             $modifiedLines = $originalLines;
             
@@ -823,7 +814,7 @@ class PatchApplicator {
             }
             
             // Write modified file
-            $content = implode('', $modifiedLines);
+            $content = preg_replace('/\r?\n/', $eol, implode('', $modifiedLines));
             file_put_contents($filePath, $content);
             
             // Verify syntax if requested
@@ -832,7 +823,11 @@ class PatchApplicator {
                 $syntaxOk = $this->verifySyntax($filePath);
                 if (!$syntaxOk['valid']) {
                     // Restore original file
-                    file_put_contents($filePath, implode('', $originalLines));
+                    if ($originalContent === null) {
+                        unlink($filePath);
+                    } else {
+                        file_put_contents($filePath, $originalContent);
+                    }
                     $lock->release();
                     return [
                         'success' => false,
@@ -868,6 +863,17 @@ class PatchApplicator {
         }
     }
     
+    /**
+     * Lines with a plain "\n" each, plus the line ending the file uses (written back on save).
+     *
+     * @return array{0: string[], 1: string}
+     */
+    private function splitKeepingEol(string $content): array {
+        $eol = substr_count($content, "\r\n") * 2 > substr_count($content, "\n") ? "\r\n" : "\n";
+        $lines = preg_split('/(?<=\n)/', str_replace("\r\n", "\n", $content), -1, PREG_SPLIT_NO_EMPTY);
+        return [$lines ?: [], $eol];
+    }
+
     private function applyHunk($hunk, $fileLines) {
         /**
          * Apply a single hunk to file lines.

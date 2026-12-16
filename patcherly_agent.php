@@ -2212,8 +2212,13 @@ class PHPAgent {
      * bundle, or ``null`` if refresh fails (operator must run ``patcherly login``).
      */
     private function ensureFreshOAuth(): ?array {
+        require_once __DIR__ . '/oauth_client.php';
         $creds = $this->resolveOAuthCreds();
         if (!$creds) return null;
+        if (patcherly_oauth_hold($creds['refresh_token'] ?? null)) {
+            $this->oauthCreds = null; // read the file again next time: `patcherly login` ends the hold
+            return null;
+        }
         $expiresAt = $creds['expires_at'] ?? null;
         $needsRefresh = false;
         if ($expiresAt) {
@@ -2221,7 +2226,6 @@ class PHPAgent {
             if ($ts === false || $ts - 30 <= time()) $needsRefresh = true;
         }
         if (!$needsRefresh) return $creds;
-        require_once __DIR__ . '/oauth_client.php';
         require_once __DIR__ . '/credential_store.php';
         $store = new PatcherlyCredentialStore($this->oauthCredFile);
         try {
@@ -2242,9 +2246,8 @@ class PHPAgent {
      *             + ``X-Patcherly-Signature`` (HMAC-SHA256 over
      *             ``METHOD\npath\nts\nbody``, hex).
      *
-     * If no valid OAuth credentials are available the request is sent without
-     * auth headers - the API will return 401, which is the correct signal for
-     * the operator to run ``patcherly login``.
+     * If no valid OAuth credentials are available there is no ``Authorization``
+     * header and the caller must not send the request.
      *
      * Caller-supplied headers take precedence (e.g. ``Content-Type``).
      */
@@ -2318,6 +2321,7 @@ class PHPAgent {
         $url = (strpos($path, 'http') === 0) ? $path : $this->buildApiEndpoint($path);
         $body = ($method === 'GET') ? '' : json_encode($data ?: []);
         $headers = $this->buildAuthHeaders($method, $path, $body, $headers);
+        if (!isset($headers['Authorization'])) return false;
         if ($method === 'GET') return $this->sendGet($url, $headers);
         return $this->sendPostJson($url, $data ?: [], $headers);
     }
@@ -2341,6 +2345,7 @@ class PHPAgent {
             $bodyStr = json_encode($data ?? []);
         }
         $headers = $this->buildAuthHeaders($method, $path, $bodyStr, $headers);
+        if (!isset($headers['Authorization'])) return [false, 0];
         $ch = curl_init($url);
         $h = ['Content-Type: application/json'];
         foreach ($headers as $k => $v) { $h[] = $k . ': ' . $v; }
@@ -2821,9 +2826,17 @@ class PHPAgent {
             . '&target_id=' . rawurlencode((string)$this->targetId) . '&limit=50';
         $url = $this->buildApiEndpoint($listPath . $listQuery);
         $reqHeaders = $this->buildAuthHeaders('GET', $listPath . $listQuery, '');
+        if (!isset($reqHeaders['Authorization'])) {
+            return;
+        }
         $respHeaders = [];
         $httpCode = 0;
         $body = $this->sendGet($url, $reqHeaders, $respHeaders, $httpCode);
+        if ($httpCode === 401 && strpos((string) $body, 'site_disabled') !== false) {
+            patcherly_oauth_hold($this->oauthCreds['refresh_token'] ?? null, true);
+            error_log('[patcherly] This site is disabled in Patcherly. Checking again in an hour.');
+            return;
+        }
         if ($body === false || $httpCode !== 200) {
             return;
         }
@@ -3095,15 +3108,7 @@ class PHPAgent {
             if ($this->handleProtectionModeHttp((int) $code, is_string($body) ? $body : '')) {
                 return 'server_error';
             }
-            if ($code === 409) {
-                return 'duplicate';
-            } elseif ($code >= 200 && $code < 300) {
-                return 'success';
-            } elseif ($code >= 500 || $code === 429) {
-                return 'server_error';
-            } else {
-                return 'client_error';
-            }
+            return QueueManager::classifyIngestStatus((int) $code);
         });
     }
 
@@ -3386,7 +3391,7 @@ function patcherly_php_local_router() {
                     echo json_encode([
                         'success' => true,
                         'content' => $result['sanitized_content'],
-                        'redacted_ranges' => $result['redacted_lines'],
+                        'redacted_ranges' => \Patcherly\Connector\Sanitizer::toAbsoluteRanges($result['redacted_lines'], $startLine),
                         'start_line' => $startLine,
                         'end_line' => $endLine,
                         'total_lines' => $totalLines,

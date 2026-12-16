@@ -47,21 +47,22 @@ class Sanitizer
      *     placeholder.
      */
     private const SENSITIVE_PATTERNS = [
+        // Key and value may be quoted and joined by "=", ":" or "=>" (array, JSON, YAML).
         // API keys and tokens
         '/["\']([A-Za-z0-9_-]{32,})["\']/' => 'API_KEY_REDACTED',
-        '/\$api[_-]?key\s*=\s*["\']([^"\']+)["\']/' => 'API_KEY_REDACTED',
-        '/\$secret[_-]?key\s*=\s*["\']([^"\']+)["\']/' => 'SECRET_KEY_REDACTED',
-        '/\$access[_-]?token\s*=\s*["\']([^"\']+)["\']/' => 'ACCESS_TOKEN_REDACTED',
-        '/\$auth[_-]?token\s*=\s*["\']([^"\']+)["\']/' => 'AUTH_TOKEN_REDACTED',
+        '/api[_-]?key["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'API_KEY_REDACTED',
+        '/secret[_-]?key["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'SECRET_KEY_REDACTED',
+        '/access[_-]?token["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'ACCESS_TOKEN_REDACTED',
+        '/auth[_-]?token["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'AUTH_TOKEN_REDACTED',
         '/bearer\s+([A-Za-z0-9._-]{20,})/i' => 'BEARER_TOKEN_REDACTED',
 
         // HMAC / JWT / signing secrets (parity with the WordPress + Python + Node connectors)
-        '/(hmac[_-]?secret|signing[_-]?key|encryption[_-]?key)\s*=\s*["\']([^"\']{8,})["\']/i' => 'HMAC_SECRET_REDACTED',
-        '/(jwt[_-]?secret|jwt[_-]?key|token[_-]?secret)\s*=\s*["\']([^"\']{8,})["\']/i' => 'JWT_SECRET_REDACTED',
+        '/(hmac[_-]?secret|signing[_-]?key|encryption[_-]?key)["\']?\s*(?:=>|[=:])\s*["\']([^"\']{8,})["\']/i' => 'HMAC_SECRET_REDACTED',
+        '/(jwt[_-]?secret|jwt[_-]?key|token[_-]?secret)["\']?\s*(?:=>|[=:])\s*["\']([^"\']{8,})["\']/i' => 'JWT_SECRET_REDACTED',
 
         // AWS credentials (parity with Python + Node)
-        '/aws[_-]?access[_-]?key[_-]?id\s*=\s*["\']([^"\']+)["\']/i' => 'AWS_ACCESS_KEY_REDACTED',
-        '/aws[_-]?secret[_-]?access[_-]?key\s*=\s*["\']([^"\']+)["\']/i' => 'AWS_SECRET_KEY_REDACTED',
+        '/aws[_-]?access[_-]?key[_-]?id["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'AWS_ACCESS_KEY_REDACTED',
+        '/aws[_-]?secret[_-]?access[_-]?key["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'AWS_SECRET_KEY_REDACTED',
         // 1.47.0 (V3): canonical AKIA*/ASIA* bare-value match so bare AWS access
         // keys in stack traces / shell history dumps get redacted even when they
         // are not wrapped in an aws_access_key_id="..." assignment.
@@ -81,12 +82,12 @@ class Sanitizer
         '/\bwhsec_[A-Za-z0-9]{20,200}\b/' => 'STRIPE_WEBHOOK_SECRET_REDACTED',
 
         // Database credentials
-        '/\$password\s*=\s*["\']([^"\']+)["\']/' => 'PASSWORD_REDACTED',
-        '/\$db[_-]?password\s*=\s*["\']([^"\']+)["\']/' => 'DB_PASSWORD_REDACTED',
-        '/\$mysql[_-]?password\s*=\s*["\']([^"\']+)["\']/' => 'MYSQL_PASSWORD_REDACTED',
+        '/password["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'PASSWORD_REDACTED',
+        '/db[_-]?password["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'DB_PASSWORD_REDACTED',
+        '/mysql[_-]?password["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'MYSQL_PASSWORD_REDACTED',
 
         // SMTP / mail credentials (parity with the WordPress + Python + Node connectors)
-        '/(smtp[_-]?password|mail[_-]?password|email[_-]?password)\s*=\s*["\']([^"\']+)["\']/i' => 'SMTP_PASSWORD_REDACTED',
+        '/(smtp[_-]?password|mail[_-]?password|email[_-]?password)["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'SMTP_PASSWORD_REDACTED',
 
         // define() constants with sensitive names
         '/define\s*\(\s*["\']?(API_KEY|SECRET_KEY|PASSWORD|TOKEN)["\']?\s*,\s*["\']([^"\']+)["\']\s*\)/' => 'SENSITIVE_DEFINE_REDACTED',
@@ -151,11 +152,6 @@ class Sanitizer
 
         foreach (self::SENSITIVE_PATTERNS as $pattern => $replacement) {
             foreach ($lines as $i => $line) {
-                // Skip comments (basic check)
-                if (preg_match('/^\s*\/\//', $line) || preg_match('/^\s*#/', $line) || preg_match('/^\s*\/\*/', $line)) {
-                    continue;
-                }
-                
                 // Check if line matches pattern
                 if (preg_match($pattern, $line)) {
                     // Apply redaction
@@ -195,6 +191,28 @@ class Sanitizer
             'redacted_lines' => $redactedLines,
             'metadata' => $metadata
         ];
+    }
+
+    /**
+     * Redacted excerpt lines as absolute file ranges, the format the API expects.
+     *
+     * @param array<int> $redactedLines Sorted line numbers counted from the excerpt start
+     * @param int $startLine File line the excerpt starts at
+     * @return array<array{0:int,1:int}> [[first, last], ...]
+     */
+    public static function toAbsoluteRanges(array $redactedLines, int $startLine): array
+    {
+        $ranges = [];
+        foreach ($redactedLines as $relative) {
+            $line = $relative + $startLine - 1;
+            $last = count($ranges) - 1;
+            if ($last >= 0 && $line === $ranges[$last][1] + 1) {
+                $ranges[$last][1] = $line;
+            } else {
+                $ranges[] = [$line, $line];
+            }
+        }
+        return $ranges;
     }
 
     /**
