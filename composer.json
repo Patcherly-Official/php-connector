@@ -1,6 +1,20 @@
 {
     "name": "patcherly/php-connector",
-    "description": "Patcherly detects bugs in real time in your app.  It creates a customized AI patch, and once you approve it, backs up your code, fixes it & tests the patch for you. If anything is off, it rolls back the changes automatically, or you can always roll it back in a click. Website: https://patcherly.com · Docs: https://help.patcherly.com/connectors/php/",
+    "description": "Error monitoring and AI bug fixing for PHP apps (Laravel, Symfony, CodeIgniter). Patcherly catches fatal errors and uncaught exceptions in production, proposes a fix for your code, and once you approve it, backs up your files, applies the patch and rolls back if a check fails. Docs: https://help.patcherly.com/connectors/php/",
+    "keywords": [
+        "error-monitoring",
+        "error-tracking",
+        "bug-fixing",
+        "debugging",
+        "error-log",
+        "exception-handling",
+        "ai",
+        "rollback",
+        "laravel",
+        "symfony",
+        "codeigniter",
+        "patcherly"
+    ],
     "type": "library",
     "license": "proprietary",
     "homepage": "https://patcherly.com",

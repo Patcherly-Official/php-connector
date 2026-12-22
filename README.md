@@ -4,8 +4,8 @@
 
 # Patcherly PHP connector
 
-**Auto-detect and fix production errors in your PHP apps.**
-Standalone agent for Laravel, Symfony, and custom PHP: pairs with your Patcherly account.
+**Error monitoring and AI bug fixing for PHP apps in production.**
+Standalone agent for Laravel, Symfony, CodeIgniter and custom PHP - pairs with your Patcherly account. On WordPress, use the [WordPress plugin](https://wordpress.org/plugins/patcherly/).
 
 **For a limited time:** [30-day Pro trial](https://help.patcherly.com/billing/trial/) - no credit card required. Cancel anytime. [Sign up](https://patcherly.com).
 
@@ -16,6 +16,16 @@ Standalone agent for Laravel, Symfony, and custom PHP: pairs with your Patcherly
 > Prefer `@latest` / unpinned Composer installs, pin a version on Packagist, or download [`php-connector.zip`](https://download.patcherly.com/connectors/php-connector.zip).
 
 </div>
+
+---
+
+## What it does
+
+- **Error monitoring** - watches your PHP logs in production and reports fatal errors and uncaught exceptions, with repeats grouped into one error.
+- **AI bug fixing** - explains the cause and proposes a patch for your own code, not a generic snippet.
+- **Safe apply** - after you approve, it backs up the files on your server, applies the patch, runs checks and rolls back if one fails.
+
+Prefer code review? A site can [open a GitHub pull request](https://help.patcherly.com/integrations/github-app/) with the fix instead.
 
 ---
 
