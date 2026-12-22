@@ -71,408 +71,247 @@ class FileLock {
     }
 }
 
+/** One hunk (block of changes) inside a unified diff. */
 class Hunk {
-    /**
-     * Represents a hunk (block of changes) in a patch.
-     */
     public $origStart;
     public $origLen;
     public $newStart;
     public $newLen;
-    public $context;
-    public $removed;
-    public $added;
     /** @var list<array{type:string,text:string}> Diff-body order (context/removed/added). */
     public $segments;
-    
+    /** @var bool Set by locate(): the file already has this change, so applying skips it. */
+    public $alreadyApplied = false;
+    /** @var bool */
+    private $whitespaceOnly;
+
     /**
      * @param list<array{type:string,text:string}> $segments
      */
-    public function __construct($origStart, $origLen, $newStart, $newLen, $context, $removed, $added, $segments = []) {
+    public function __construct($origStart, $origLen, $newStart, $newLen, $segments) {
         $this->origStart = $origStart;
         $this->origLen = $origLen;
         $this->newStart = $newStart;
         $this->newLen = $newLen;
-        $this->context = $context;
-        $this->removed = $removed;
-        $this->added = $added;
         $this->segments = $segments;
+        $trimmed = static function (array $seg): string {
+            return trim($seg['text']);
+        };
+        $this->whitespaceOnly = array_map($trimmed, $this->lines('added')) === array_map($trimmed, $this->lines('removed'));
     }
 
-    /** @return int Lines consumed from the original file for this hunk. */
-    private function orig_lines_in_hunk(): int {
-        if ($this->segments !== []) {
-            return count($this->orig_file_segments());
-        }
-        return count($this->context) + count($this->removed);
-    }
-
-    /**
-     * @return int Index of last added/removed segment, or -1.
-     */
-    private function last_change_segment_index(): int {
-        $last = -1;
-        foreach ($this->segments as $i => $seg) {
-            $type = $seg['type'] ?? '';
-            if ($type === 'added' || $type === 'removed') {
-                $last = (int) $i;
+    /** Index after the last change. Context from there on is decorative: AI diffs often invent it. */
+    public function trailingStart(): int {
+        for ($i = count($this->segments); $i > 0; $i--) {
+            if ($this->segments[$i - 1]['type'] !== 'context') {
+                return $i;
             }
         }
-        return $last;
+        return 0;
     }
 
     /**
-     * Segments that consume lines from the original file.
-     * Trailing context after the last change is decorative in many AI diffs and must not
-     * be validated against (or consume) lines past a truncated/corrupt target file.
-     * Mid-hunk context between multiple change sites must still be matched.
+     * The code before the change (leave out 'added') or after it (leave out 'removed').
      *
      * @return list<array{type:string,text:string}>
      */
-    private function orig_file_segments(): array {
-        if ($this->segments === []) {
-            return [];
-        }
-        $lastChange = $this->last_change_segment_index();
-        $result = [];
-        foreach ($this->segments as $i => $seg) {
-            $type = $seg['type'] ?? '';
-            if ($type === 'added') {
-                continue;
+    public function lines(string $leaveOut): array {
+        return array_values(array_filter(
+            array_slice($this->segments, 0, $this->trailingStart()),
+            static function (array $seg) use ($leaveOut): bool {
+                return $seg['type'] !== $leaveOut;
             }
-            if ($type === 'context' && (int) $i > $lastChange) {
-                continue;
-            }
-            $result[] = $seg;
-        }
-        return $result;
-    }
-    
-    public function canApplyTo($fileLines) {
-        /**
-         * Check if this hunk can be applied to the file.
-         * Returns: ['canApply' => bool, 'error' => string|null]
-         */
-        if ($this->origStart < 1) {
-            return ['canApply' => false, 'error' => 'Invalid start line (must be >= 1)'];
-        }
-
-        $origLines = $this->orig_lines_in_hunk();
-        if ($this->origStart - 1 + $origLines > count($fileLines)) {
-            return [
-                'canApply' => false,
-                'error' => "Hunk starts at line {$this->origStart} but file has only " . count($fileLines) . " lines"
-            ];
-        }
-
-        if ($this->segments !== []) {
-            $idx = $this->origStart - 1;
-            foreach ($this->orig_file_segments() as $seg) {
-                if ($idx >= count($fileLines)) {
-                    return ['canApply' => false, 'error' => 'Context mismatch: file too short'];
-                }
-                $expected = rtrim((string) ($seg['text'] ?? ''), "\r\n");
-                $actual = rtrim($fileLines[$idx], "\r\n");
-                if ($actual !== $expected) {
-                    return [
-                        'canApply' => false,
-                        'error' => "Context mismatch at line " . ($idx + 1)
-                    ];
-                }
-                $idx++;
-            }
-            return ['canApply' => true, 'error' => null];
-        }
-        
-        $startIdx = $this->origStart - 1;
-        foreach ($this->context as $i => $expectedLine) {
-            if ($startIdx + $i >= count($fileLines)) {
-                return ['canApply' => false, 'error' => 'Context mismatch: file too short'];
-            }
-            $expected = rtrim($expectedLine, "\r\n");
-            $actual = rtrim($fileLines[$startIdx + $i], "\r\n");
-            if ($actual !== $expected) {
-                return [
-                    'canApply' => false,
-                    'error' => "Context mismatch at line " . ($this->origStart + $i)
-                ];
-            }
-        }
-        
-        return ['canApply' => true, 'error' => null];
+        ));
     }
 
-    public function matchesPostImage($fileLines) {
-        if ($this->newStart < 1) {
-            return ['matches' => false, 'error' => 'Invalid new start line (must be >= 1)'];
+    /** True when a line of this type has a letter, digit or underscore, so not only blanks and brackets. */
+    private static function has_code(array $segments, ?string $type = null): bool {
+        foreach ($segments as $seg) {
+            if (($type === null || $seg['type'] === $type) && preg_match('/[A-Za-z0-9_]/', $seg['text'])) {
+                return true;
+            }
         }
-
-        $idx = $this->newStart - 1;
-        if ($this->segments !== []) {
-            foreach ($this->segments as $seg) {
-                $type = $seg['type'] ?? '';
-                if ($type === 'removed') {
-                    continue;
-                }
-                if ($idx >= count($fileLines)) {
-                    return ['matches' => false, 'error' => 'Post-image mismatch: file too short'];
-                }
-                $expected = rtrim((string) ($seg['text'] ?? ''), "\r\n");
-                $actual = rtrim($fileLines[$idx], "\r\n");
-                if ($actual !== $expected) {
-                    return [
-                        'matches' => false,
-                        'error' => "Post-image mismatch at line " . ($idx + 1),
-                    ];
-                }
-                $idx++;
-            }
-            return ['matches' => true, 'error' => null];
-        }
-
-        foreach ($this->context as $line) {
-            if ($idx >= count($fileLines)) {
-                return ['matches' => false, 'error' => 'Post-image mismatch: file too short'];
-            }
-            $expected = rtrim($line, "\r\n");
-            $actual = rtrim($fileLines[$idx], "\r\n");
-            if ($actual !== $expected) {
-                return [
-                    'matches' => false,
-                    'error' => "Post-image mismatch at line " . ($idx + 1),
-                ];
-            }
-            $idx++;
-        }
-        foreach ($this->added as $line) {
-            if ($idx >= count($fileLines)) {
-                return ['matches' => false, 'error' => 'Post-image mismatch: file too short'];
-            }
-            $expected = rtrim($line, "\r\n");
-            $actual = rtrim($fileLines[$idx], "\r\n");
-            if ($actual !== $expected) {
-                return [
-                    'matches' => false,
-                    'error' => "Post-image mismatch at line " . ($idx + 1),
-                ];
-            }
-            $idx++;
-        }
-
-        return ['matches' => true, 'error' => null];
-    }
-
-    private static function line_core(string $line): string {
-        return rtrim($line, "\r\n");
-    }
-
-    private static function leading_ws(string $line): string {
-        $line = self::line_core($line);
-        if (preg_match('/^([ \t]*)/', $line, $m)) {
-            return $m[1];
-        }
-        return '';
-    }
-
-    /**
-     * Match patch vs file lines allowing leading indent drift.
-     * Whitespace-only / blank lines stay exact so empty vs tab-only never false-match.
-     */
-    private static function lines_match_flexible(string $a, string $b): bool {
-        $a = self::line_core($a);
-        $b = self::line_core($b);
-        if ($a === $b) {
-            return true;
-        }
-        $ka = ltrim($a, " \t");
-        $kb = ltrim($b, " \t");
-        if ($ka === '' || $kb === '') {
-            return false;
-        }
-        return $ka === $kb;
-    }
-
-    private function reanchor_with_indent_rewrite($fileLines, int $ctxStart): bool {
-        if ($ctxStart < 0 || $this->segments === []) {
-            return false;
-        }
-
-        $headerDelta = $this->newStart - $this->origStart;
-        $lastChange = $this->last_change_segment_index();
-        $savedOrig = $this->origStart;
-        $savedNew = $this->newStart;
-        $savedSegments = $this->segments;
-        $savedContext = $this->context;
-        $savedRemoved = $this->removed;
-        $savedAdded = $this->added;
-
-        $idx = $ctxStart;
-        $patchRemovedIndent = null;
-        $fileRemovedIndent = null;
-        $newSegments = [];
-        $newContext = [];
-        $newRemoved = [];
-        $newAdded = [];
-
-        foreach ($this->segments as $i => $seg) {
-            $type = $seg['type'] ?? '';
-            $text = (string) ($seg['text'] ?? '');
-
-            if ($type === 'context' && (int) $i > $lastChange) {
-                $newSegments[] = $seg;
-                continue;
-            }
-
-            if ($type === 'added') {
-                $newSegments[] = ['type' => 'added', 'text' => $text];
-                continue;
-            }
-
-            if ($idx >= count($fileLines)) {
-                $this->origStart = $savedOrig;
-                $this->newStart = $savedNew;
-                $this->segments = $savedSegments;
-                $this->context = $savedContext;
-                $this->removed = $savedRemoved;
-                $this->added = $savedAdded;
-                return false;
-            }
-
-            $fileText = self::line_core($fileLines[$idx]);
-            $patchText = self::line_core($text);
-            if (!self::lines_match_flexible($fileText, $patchText)) {
-                $this->origStart = $savedOrig;
-                $this->newStart = $savedNew;
-                $this->segments = $savedSegments;
-                $this->context = $savedContext;
-                $this->removed = $savedRemoved;
-                $this->added = $savedAdded;
-                return false;
-            }
-
-            if ($type === 'removed' && $patchRemovedIndent === null) {
-                $patchRemovedIndent = self::leading_ws($patchText);
-                $fileRemovedIndent = self::leading_ws($fileText);
-            }
-
-            $newSegments[] = ['type' => $type, 'text' => $fileText];
-            if ($type === 'context') {
-                $newContext[] = $fileText;
-            } else {
-                $newRemoved[] = $fileText;
-            }
-            $idx++;
-        }
-
-        foreach ($newSegments as $si => $seg) {
-            if (($seg['type'] ?? '') !== 'added') {
-                continue;
-            }
-            $t = self::line_core((string) ($seg['text'] ?? ''));
-            if ($patchRemovedIndent !== null && $fileRemovedIndent !== null && $patchRemovedIndent !== $fileRemovedIndent) {
-                if ($patchRemovedIndent !== '' && strpos($t, $patchRemovedIndent) === 0) {
-                    $t = $fileRemovedIndent . substr($t, strlen($patchRemovedIndent));
-                } else {
-                    $t = $fileRemovedIndent . ltrim($t, " \t");
-                }
-            }
-            $newSegments[$si] = ['type' => 'added', 'text' => $t];
-            $newAdded[] = $t;
-        }
-
-        $this->segments = $newSegments;
-        $this->context = $newContext;
-        $this->removed = $newRemoved;
-        $this->added = $newAdded;
-        $this->origStart = $ctxStart + 1;
-        $this->newStart = $this->origStart + $headerDelta;
-
-        if ($this->canApplyTo($fileLines)['canApply']) {
-            return true;
-        }
-
-        $this->origStart = $savedOrig;
-        $this->newStart = $savedNew;
-        $this->segments = $savedSegments;
-        $this->context = $savedContext;
-        $this->removed = $savedRemoved;
-        $this->added = $savedAdded;
         return false;
     }
 
-    /**
-     * Re-anchor hunk line numbers by searching for the removed line + leading context.
-     * Handles ingest_snapshot line drift and AI leading-indent drift vs the live file.
-     */
-    public function tryRelocateInFile($fileLines): bool {
-        if ($this->canApplyTo($fileLines)['canApply']) {
+    /** Indentation, trailing spaces and blank lines may differ, unless they are the change itself. */
+    private function line_matches(string $line, array $seg, bool $exact): bool {
+        $line = rtrim($line, "\r\n");
+        $text = rtrim($seg['text'], "\r\n");
+        if ($line === $text) {
             return true;
         }
-        if ($this->segments === [] || $this->removed === []) {
+        if ($exact || ($this->whitespaceOnly && $seg['type'] !== 'context')) {
             return false;
         }
+        return trim($line) === trim($text);
+    }
 
-        $leadingContext = [];
-        foreach ($this->segments as $seg) {
-            $type = $seg['type'] ?? '';
-            if ($type === 'removed') {
+    private function matches(array $fileLines, int $start, array $segments, bool $exact = false): bool {
+        if ($start < 0 || $start + count($segments) > count($fileLines)) {
+            return false;
+        }
+        foreach ($segments as $i => $seg) {
+            if (!$this->line_matches($fileLines[$start + $i], $seg, $exact)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Where the code before the change is: at the header line, else the best match in the file. */
+    private function find_original(array $fileLines): ?int {
+        $header = $this->origStart - 1;
+        $before = $this->lines('added');
+        if ($this->matches($fileLines, $header, $before, true)) {
+            return $header;
+        }
+        $starts = self::has_code($before) ? array_keys($fileLines) : [$header];
+        $trailing = array_slice($this->segments, $this->trailingStart());
+        $best = null;
+        $bestRank = null;
+        foreach ($starts as $start) {
+            if (!$this->matches($fileLines, $start, $before)) {
+                continue;
+            }
+            $rank = [
+                (int) !($this->matches($fileLines, $start + count($before), $trailing)
+                    || $this->matches($fileLines, $start + count($this->lines('removed')), $trailing)),
+                (int) !$this->matches($fileLines, $start, $before, true),
+                abs($start - $header),
+            ];
+            if ($bestRank === null || $rank < $bestRank) {
+                $best = $start;
+                $bestRank = $rank;
+            }
+        }
+        return $best;
+    }
+
+    /** True when the code after the change is at $start and is specific enough to prove it. */
+    private function is_applied_at(array $fileLines, int $start, bool $exact): bool {
+        $after = $this->lines('removed');
+        if (!$this->matches($fileLines, $start, $after, $exact)) {
+            return false;
+        }
+        $trailing = array_slice($this->segments, $this->trailingStart());
+        if (self::has_code($after) && self::has_code($trailing)
+            && $this->matches($fileLines, $start + count($after), $trailing)) {
+            return true;
+        }
+        return self::has_code($after, 'added')
+            && ($exact || $start === $this->newStart - 1 || self::has_code($after, 'context'));
+    }
+
+    /** Anchor the hunk at $start, take context from the file and shift the added lines to its indentation. */
+    private function adopt_file_whitespace(array $fileLines, int $start): void {
+        $trailingStart = $this->trailingStart();
+        $reference = null;
+        $changeSeen = false;
+        $removedSeen = false;
+        $line = $start;
+        for ($i = 0; $i < $trailingStart; $i++) {
+            ['type' => $type, 'text' => $text] = $this->segments[$i];
+            if ($type === 'added') {
+                $changeSeen = true;
+                continue;
+            }
+            $live = rtrim($fileLines[$line++], "\r\n");
+            $this->segments[$i]['text'] = $live;
+            // Added lines follow the first removed line, else the context line right above them.
+            $isRemoved = $type === 'removed';
+            if (trim($live) !== '' && !$removedSeen && ($isRemoved || !$changeSeen || $reference === null)) {
+                $reference = [$text, $live];
+                $removedSeen = $isRemoved;
+            }
+        }
+
+        if ($reference !== null) {
+            [$patchIndent, $fileIndent] = array_map(static function (string $text): string {
+                return substr($text, 0, strspn($text, " \t"));
+            }, $reference);
+            for ($i = 0; $i < $trailingStart; $i++) {
+                ['type' => $type, 'text' => $text] = $this->segments[$i];
+                if ($type === 'added' && $patchIndent !== $fileIndent && trim($text) !== '') {
+                    $this->segments[$i]['text'] = $fileIndent . (strncmp($text, $patchIndent, strlen($patchIndent)) === 0
+                        ? substr($text, strlen($patchIndent))
+                        : ltrim($text, " \t"));
+                }
+            }
+        }
+
+        $this->newStart += $start + 1 - $this->origStart;
+        $this->origStart = $start + 1;
+    }
+
+    /**
+     * Find this hunk in the file: anchors it there, or marks it as already applied.
+     *
+     * @return string|null Error when the file has neither the code before the change nor the code after it.
+     */
+    public function locate(array $fileLines): ?string {
+        $this->alreadyApplied = false;
+        $header = $this->origStart - 1;
+        $before = $this->lines('added');
+        $start = $this->find_original($fileLines);
+        $isExact = $start !== null && $this->matches($fileLines, $start, $before, true);
+        if ($start !== $header || !$isExact) {
+            // The original code may be there again elsewhere, or differ from the new code only in
+            // whitespace: the new code wins when it is nearer, or as near and a better match.
+            $distance = null;
+            foreach (array_keys($fileLines) as $i) {
+                if ($this->is_applied_at($fileLines, $i, $start !== null)) {
+                    $distance = min($distance ?? PHP_INT_MAX, abs($i + 1 - $this->newStart));
+                }
+            }
+            $this->alreadyApplied = $distance !== null
+                && ($start === null || $distance < abs($start - $header) + (int) !$isExact);
+            if ($this->alreadyApplied) {
+                return null;
+            }
+            if ($start === null) {
+                return $this->mismatch_error($fileLines);
+            }
+        }
+
+        $this->adopt_file_whitespace($fileLines, $start);
+        // A change that only adds lines still finds its original code after it was applied.
+        $trailing = array_slice($this->segments, $this->trailingStart());
+        $after = $this->lines('removed');
+        $grown = count($after) - count($before);
+        if ($grown > 0 && $trailing !== [] && $this->matches($fileLines, $start + count($before), $trailing)) {
+            // The line added may equal the next one: only both together prove it.
+            $this->alreadyApplied = $this->matches($fileLines, $start, $after, true)
+                && $this->matches($fileLines, $start + count($after), $trailing)
+                && (self::has_code($after, 'added') || self::has_code($trailing));
+            return null;
+        }
+        for ($i = $start - $grown; $grown > 0 && $i <= $start && !$this->alreadyApplied; $i++) {
+            $this->alreadyApplied = $this->is_applied_at($fileLines, $i, true);
+        }
+        return null;
+    }
+
+    private function mismatch_error(array $fileLines): string {
+        if ($this->origStart < 1) {
+            return 'Invalid start line (must be >= 1)';
+        }
+        $before = $this->lines('added');
+        if ($this->origStart - 1 + count($before) > count($fileLines)) {
+            return "Hunk starts at line {$this->origStart} but file has only " . count($fileLines) . ' lines';
+        }
+        $line = $this->origStart;
+        foreach ($before as $seg) {
+            if (!$this->line_matches($fileLines[$line - 1], $seg, false)) {
                 break;
             }
-            if ($type === 'context') {
-                $leadingContext[] = self::line_core((string) ($seg['text'] ?? ''));
-            }
+            $line++;
         }
-
-        $removedNeedle = self::line_core((string) ($this->removed[0] ?? ''));
-        if ($removedNeedle === '' || ltrim($removedNeedle, " \t") === '') {
-            return false;
-        }
-
-        $ctxCount = count($leadingContext);
-
-        for ($i = 0; $i < count($fileLines); $i++) {
-            if (!self::lines_match_flexible($fileLines[$i], $removedNeedle)) {
-                continue;
-            }
-            $ctxStart = $i - $ctxCount;
-            if ($ctxStart < 0) {
-                continue;
-            }
-            $matched = true;
-            for ($j = 0; $j < $ctxCount; $j++) {
-                if (!self::lines_match_flexible($fileLines[$ctxStart + $j], $leadingContext[$j])) {
-                    $matched = false;
-                    break;
-                }
-            }
-            if (!$matched) {
-                continue;
-            }
-
-            $headerDelta = $this->newStart - $this->origStart;
-            $savedOrig = $this->origStart;
-            $savedNew = $this->newStart;
-            $this->origStart = $ctxStart + 1;
-            $this->newStart = $this->origStart + $headerDelta;
-            if ($this->canApplyTo($fileLines)['canApply']) {
-                return true;
-            }
-            $this->origStart = $savedOrig;
-            $this->newStart = $savedNew;
-
-            if ($this->reanchor_with_indent_rewrite($fileLines, $ctxStart)) {
-                return true;
-            }
-        }
-
-        return false;
+        return "Context mismatch at line {$line}";
     }
 }
 
+/** A patch for a single file, composed of one or more hunks. */
 class FilePatch {
-    /**
-     * Represents a patch for a single file.
-     */
     public $filePath;
     public $hunks = [];
     
@@ -483,14 +322,25 @@ class FilePatch {
     public function addHunk($hunk) {
         $this->hunks[] = $hunk;
     }
+
+    /** True when the last canApplyTo() found every change in the file already. */
+    public function isAlreadyApplied(): bool {
+        foreach ($this->hunks as $hunk) {
+            if (!$hunk->alreadyApplied) {
+                return false;
+            }
+        }
+        return $this->hunks !== [];
+    }
     
+    /**
+     * Locate every hunk in the file. Also OK when the patch is already applied.
+     *
+     * @return array{canApply:bool, error:string|null}
+     */
     public function canApplyTo($filePath) {
-        /**
-         * Check if this patch can be applied to the file.
-         * Returns: ['canApply' => bool, 'error' => string|null]
-         */
         if (!file_exists($filePath)) {
-            // If file doesn't exist, check if all hunks are additions
+            // Missing target is OK only if every hunk is pure additions.
             foreach ($this->hunks as $hunk) {
                 if ($hunk->origLen > 0) {
                     return ['canApply' => false, 'error' => 'File does not exist and patch contains deletions'];
@@ -498,70 +348,19 @@ class FilePatch {
             }
             return ['canApply' => true, 'error' => null];
         }
-        
-        // Read file
-        $fileLines = [];
-        try {
-            $content = file_get_contents($filePath);
-            if ($content === false) {
-                return ['canApply' => false, 'error' => 'Cannot read file'];
-            }
-            $fileLines = explode("\n", $content);
-            // Add newlines back (except last line if file doesn't end with newline)
-            $fileLines = array_map(function($line, $idx, $arr) use ($content) {
-                if ($idx < count($arr) - 1 || substr($content, -1) === "\n") {
-                    return $line . "\n";
-                }
-                return $line;
-            }, $fileLines, array_keys($fileLines), array_fill(0, count($fileLines), $fileLines));
-        } catch (Exception $e) {
-            return ['canApply' => false, 'error' => "Cannot read file: {$e->getMessage()}"];
+
+        $content = file_get_contents($filePath);
+        if ($content === false) {
+            return ['canApply' => false, 'error' => 'Cannot read file'];
         }
-        
-        // Check each hunk
+        $fileLines = explode("\n", $content);
         foreach ($this->hunks as $i => $hunk) {
-            if (!$hunk->canApplyTo($fileLines)['canApply']) {
-                $hunk->tryRelocateInFile($fileLines);
-            }
-            $result = $hunk->canApplyTo($fileLines);
-            if (!$result['canApply']) {
-                return ['canApply' => false, 'error' => "Hunk " . ($i + 1) . ": {$result['error']}"];
+            $error = $hunk->locate($fileLines);
+            if ($error !== null) {
+                return ['canApply' => false, 'error' => 'Hunk ' . ($i + 1) . ": {$error}"];
             }
         }
-        
         return ['canApply' => true, 'error' => null];
-    }
-
-    public function matchesPostImage($filePath) {
-        if (!file_exists($filePath)) {
-            return ['matches' => false, 'error' => 'File does not exist'];
-        }
-
-        $fileLines = [];
-        try {
-            $content = file_get_contents($filePath);
-            if ($content === false) {
-                return ['matches' => false, 'error' => 'Cannot read file'];
-            }
-            $fileLines = explode("\n", $content);
-            $fileLines = array_map(function($line, $idx, $arr) use ($content) {
-                if ($idx < count($arr) - 1 || substr($content, -1) === "\n") {
-                    return $line . "\n";
-                }
-                return $line;
-            }, $fileLines, array_keys($fileLines), array_fill(0, count($fileLines), $fileLines));
-        } catch (Exception $e) {
-            return ['matches' => false, 'error' => "Cannot read file: {$e->getMessage()}"];
-        }
-
-        foreach ($this->hunks as $i => $hunk) {
-            $result = $hunk->matchesPostImage($fileLines);
-            if (!$result['matches']) {
-                return ['matches' => false, 'error' => "Hunk " . ($i + 1) . ": {$result['error']}"];
-            }
-        }
-
-        return ['matches' => true, 'error' => null];
     }
 }
 
@@ -709,9 +508,6 @@ class PatchApplicator {
         $newStart = intval($matches[3]);
         $newLen = intval($matches[4] ?? 1);
         
-        $context = [];
-        $removed = [];
-        $added = [];
         $segments = [];
         
         // Parse hunk content
@@ -725,26 +521,24 @@ class PatchApplicator {
             }
             
             if (strpos($line, ' ') === 0) {
-                $text = substr($line, 1);
-                $context[] = $text;
-                $segments[] = ['type' => 'context', 'text' => $text];
+                $segments[] = ['type' => 'context', 'text' => substr($line, 1)];
             } elseif (strpos($line, '-') === 0) {
-                $text = substr($line, 1);
-                $removed[] = $text;
-                $segments[] = ['type' => 'removed', 'text' => $text];
+                $segments[] = ['type' => 'removed', 'text' => substr($line, 1)];
             } elseif (strpos($line, '+') === 0) {
-                $text = substr($line, 1);
-                $added[] = $text;
-                $segments[] = ['type' => 'added', 'text' => $text];
+                $segments[] = ['type' => 'added', 'text' => substr($line, 1)];
             } elseif (trim($line) === '') {
-                $context[] = '';
                 $segments[] = ['type' => 'context', 'text' => ''];
             }
             
             $i++;
         }
-        
-        return [new Hunk($origStart, $origLen, $newStart, $newLen, $context, $removed, $added, $segments), $i];
+
+        // Blank lines after a hunk are not part of it.
+        while ($segments !== [] && end($segments) === ['type' => 'context', 'text' => '']) {
+            array_pop($segments);
+        }
+
+        return [new Hunk($origStart, $origLen, $newStart, $newLen, $segments), $i];
     }
     
     public function applyPatch($filePatch, $filePath, $dryRun = false, $verifySyntax = true) {
@@ -762,14 +556,6 @@ class PatchApplicator {
         // Check if patch can be applied
         $canApply = $filePatch->canApplyTo($filePath);
         if (!$canApply['canApply']) {
-            $already = $filePatch->matchesPostImage($filePath);
-            if (!empty($already['matches'])) {
-                return [
-                    'success' => true,
-                    'message' => "Patch already applied to {$filePath}",
-                    'syntaxErrors' => null,
-                ];
-            }
             $out = [
                 'success' => false,
                 'message' => "Cannot apply patch: {$canApply['error']}",
@@ -779,6 +565,13 @@ class PatchApplicator {
                 $out['reason'] = 'source_stale';
             }
             return $out;
+        }
+        if ($filePatch->isAlreadyApplied()) {
+            return [
+                'success' => true,
+                'message' => "Patch already applied to {$filePath}",
+                'syntaxErrors' => null
+            ];
         }
         
         if ($dryRun) {
@@ -810,7 +603,9 @@ class PatchApplicator {
             });
             
             foreach ($filePatch->hunks as $hunk) {
-                $modifiedLines = $this->applyHunk($hunk, $modifiedLines);
+                if (!$hunk->alreadyApplied) {
+                    $modifiedLines = $this->applyHunk($hunk, $modifiedLines);
+                }
             }
             
             // Write modified file
@@ -874,72 +669,25 @@ class PatchApplicator {
         return [$lines ?: [], $eol];
     }
 
+    /** Apply one hunk that locate() has anchored. */
     private function applyHunk($hunk, $fileLines) {
-        /**
-         * Apply a single hunk to file lines.
-         */
         $startIdx = $hunk->origStart - 1;
-
-        if (!empty($hunk->segments)) {
-            $result = array_slice($fileLines, 0, $startIdx);
-            $origConsumed = 0;
-            $trailingDecorative = [];
-            $lastChange = -1;
-            foreach ($hunk->segments as $i => $seg) {
-                $type = $seg['type'] ?? '';
-                if ($type === 'added' || $type === 'removed') {
-                    $lastChange = (int) $i;
-                }
-            }
-            foreach ($hunk->segments as $i => $seg) {
-                $type = $seg['type'] ?? '';
-                $text = (string) ($seg['text'] ?? '');
-                if ($type === 'context') {
-                    if ((int) $i > $lastChange) {
-                        $trailingDecorative[] = $text;
-                        continue;
-                    }
-                    $result[] = (substr($text, -1) === "\n") ? $text : ($text . "\n");
-                    $origConsumed++;
-                } elseif ($type === 'removed') {
-                    $origConsumed++;
-                } elseif ($type === 'added') {
-                    $result[] = (substr($text, -1) === "\n") ? $text : ($text . "\n");
-                }
-            }
-            $remainingStart = $startIdx + $origConsumed;
-            if ($remainingStart < count($fileLines)) {
-                $result = array_merge($result, array_slice($fileLines, $remainingStart));
-            } elseif ($trailingDecorative !== []) {
-                foreach ($trailingDecorative as $text) {
-                    $result[] = (substr($text, -1) === "\n") ? $text : ($text . "\n");
-                }
-            }
-            return $result;
+        $remainingStart = $startIdx + count($hunk->lines('added'));
+        $written = $hunk->lines('removed');
+        if ($remainingStart >= count($fileLines)) {
+            // The file ends here: the trailing context may be the part that was cut off.
+            $written = array_merge($written, array_slice($hunk->segments, $hunk->trailingStart()));
         }
-        
-        // Remove old lines
-        $linesToRemove = count($hunk->context) + count($hunk->removed);
-        $result = array_slice($fileLines, 0, $startIdx);
-        
-        // Add context + new lines
-        foreach ($hunk->context as $line) {
-            $result[] = (substr($line, -1) === "\n") ? $line : ($line . "\n");
-        }
-        
-        foreach ($hunk->added as $line) {
-            $result[] = (substr($line, -1) === "\n") ? $line : ($line . "\n");
-        }
-        
-        // Add remaining lines
-        $remainingStart = $startIdx + $linesToRemove;
-        if ($remainingStart < count($fileLines)) {
-            $result = array_merge($result, array_slice($fileLines, $remainingStart));
-        }
-        
-        return $result;
+        $newLines = array_map(static function (array $seg): string {
+            return rtrim($seg['text'], "\r\n") . "\n";
+        }, $written);
+        return array_merge(
+            array_slice($fileLines, 0, max($startIdx, 0)),
+            $newLines,
+            array_slice($fileLines, max($remainingStart, 0))
+        );
     }
-    
+
     private function verifySyntax($filePath) {
         /**
          * Verify syntax of a PHP file.
