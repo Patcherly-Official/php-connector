@@ -236,7 +236,9 @@ class AgentBackupManager {
             'files' => $backupManifest,
             'backup_version' => 1
         ];
-        file_put_contents($manifestPath, json_encode($manifestData, JSON_PRETTY_PRINT));
+        if (file_put_contents($manifestPath, json_encode($manifestData, JSON_PRETTY_PRINT)) === false) {
+            throw new Exception("Failed to write backup file: {$manifestPath}");
+        }
         
         // Verify backup integrity if requested
         $verified = true;
@@ -366,7 +368,10 @@ class AgentBackupManager {
                 }
                 
                 // Write restored file
-                file_put_contents($targetPath, $content);
+                if (@file_put_contents($targetPath, $content) !== strlen($content)) {
+                    error_log("Failed to write restored file: {$targetPath}");
+                    return false;
+                }
                 
                 // Verify restored file checksum
                 $restoredChecksum = hash('sha256', $content);

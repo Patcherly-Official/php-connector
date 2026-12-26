@@ -134,8 +134,17 @@ if (!function_exists('patcherly_oauth_poll_for_token')) {
 }
 
 if (!defined('PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES')) {
-    // Keep in sync with settings_schema connector_local_refresh_retries default.
+    // Used until the API has sent a number. Keep in sync with settings_schema connector_local_refresh_retries.
     define('PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES', 3);
+}
+
+if (!function_exists('patcherly_oauth_local_refresh_retries')) {
+    /** Tries to renew the token: the number that came with the saved token (at most 5), else the default. */
+    function patcherly_oauth_local_refresh_retries(array $creds): int
+    {
+        $n = (int) ($creds['local_refresh_retries'] ?? 0);
+        return $n > 0 ? min($n, 5) : (int) PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES;
+    }
 }
 
 if (!defined('PATCHERLY_OAUTH_HOLD_SECONDS')) {
@@ -386,7 +395,7 @@ if (!function_exists('patcherly_oauth_ensure_fresh_token')) {
             throw new RuntimeException('Access token expired and no refresh_token available.');
         }
         $last = null;
-        $max = (int) PATCHERLY_OAUTH_LOCAL_REFRESH_RETRIES;
+        $max = patcherly_oauth_local_refresh_retries($creds);
         for ($attempt = 1; $attempt <= $max; $attempt++) {
             try {
                 $fresh = patcherly_oauth_refresh_token($apiBase, $clientId, $refresh);

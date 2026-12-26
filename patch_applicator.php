@@ -30,6 +30,9 @@ function patcherly_is_source_stale_can_apply_error($error) {
 }
 
 class FileLock {
+    /** A lock this old was left behind by a process that was stopped halfway. */
+    private const STALE_SECONDS = 300;
+
     /**
      * File locking mechanism using lock files.
      */
@@ -43,6 +46,10 @@ class FileLock {
     }
     
     public function acquire() {
+        clearstatcache(true, $this->lockFile);
+        if (file_exists($this->lockFile) && time() - (int) @filemtime($this->lockFile) > self::STALE_SECONDS) {
+            @unlink($this->lockFile);
+        }
         try {
             // Try to create lock file exclusively
             $this->lockHandle = fopen($this->lockFile, 'x');
@@ -64,8 +71,6 @@ class FileLock {
         if ($this->lockHandle) {
             fclose($this->lockHandle);
             $this->lockHandle = null;
-        }
-        if (file_exists($this->lockFile)) {
             @unlink($this->lockFile);
         }
     }
@@ -573,6 +578,9 @@ class PatchApplicator {
                 'syntaxErrors' => null
             ];
         }
+        if (file_exists($filePath) && !is_writable($filePath)) {
+            return self::notWritableResult($filePath);
+        }
         
         if ($dryRun) {
             return [
@@ -610,35 +618,30 @@ class PatchApplicator {
             
             // Write modified file
             $content = preg_replace('/\r?\n/', $eol, implode('', $modifiedLines));
-            file_put_contents($filePath, $content);
-            
-            // Verify syntax if requested
-            $syntaxErrors = null;
-            if ($verifySyntax) {
-                $syntaxOk = $this->verifySyntax($filePath);
-                if (!$syntaxOk['valid']) {
-                    // Restore original file
-                    if ($originalContent === null) {
-                        unlink($filePath);
-                    } else {
-                        file_put_contents($filePath, $originalContent);
-                    }
-                    $lock->release();
-                    return [
-                        'success' => false,
-                        'message' => 'Syntax validation failed',
-                        'syntaxErrors' => $syntaxOk['errors']
-                    ];
-                }
-                $syntaxErrors = $syntaxOk['errors'] ?? [];
+
+            // Checked before the write, so visitors never get a broken file.
+            $syntaxOk = $verifySyntax
+                ? $this->verifySyntax($filePath, $content, (string) $originalContent)
+                : ['valid' => true, 'errors' => null];
+            if (!$syntaxOk['valid']) {
+                $lock->release();
+                return [
+                    'success' => false,
+                    'message' => 'Syntax validation failed: ' . implode('; ', $syntaxOk['errors']),
+                    'syntaxErrors' => $syntaxOk['errors']
+                ];
             }
-            
+
+            if (@file_put_contents($filePath, $content) !== strlen($content)) {
+                $lock->release();
+                return self::notWritableResult($filePath);
+            }
             $lock->release();
-            
+
             return [
                 'success' => true,
                 'message' => "Patch applied successfully to {$filePath}",
-                'syntaxErrors' => $syntaxErrors
+                'syntaxErrors' => $syntaxOk['errors']
             ];
         } catch (PatchApplyError $e) {
             $lock->release();
@@ -658,6 +661,16 @@ class PatchApplicator {
         }
     }
     
+    /** The write failed: a problem with the file on the site, not with the patch. */
+    private static function notWritableResult(string $filePath): array {
+        return [
+            'success' => false,
+            'message' => "The site cannot write to {$filePath}. Check the file's permissions or owner, then retry the fix.",
+            'syntaxErrors' => null,
+            'reason' => 'file_not_writable',
+        ];
+    }
+
     /**
      * Lines with a plain "\n" each, plus the line ending the file uses (written back on save).
      *
@@ -688,33 +701,32 @@ class PatchApplicator {
         );
     }
 
-    private function verifySyntax($filePath) {
-        /**
-         * Verify syntax of a PHP file.
-         * Returns: ['valid' => bool, 'errors' => array]
-         */
+    /**
+     * Check the patched code before it is written.
+     *
+     * @return array{valid:bool, errors:string[]}
+     */
+    private function verifySyntax($filePath, string $code, string $original) {
         $ext = strtolower(pathinfo($filePath, PATHINFO_EXTENSION));
-        
+
+        if ($ext === 'js' || $ext === 'mjs') {
+            // A file our parser cannot read before the patch either says nothing about the patch.
+            $error = self::javascriptSyntaxError($code);
+            $valid = $error === null || self::javascriptSyntaxError($original) !== null;
+            return ['valid' => $valid, 'errors' => $valid ? [] : [$error]];
+        }
         if ($ext !== 'php' && $ext !== 'phtml') {
-            // For non-PHP files, assume valid
             return ['valid' => true, 'errors' => []];
         }
-        
+
         try {
             // Parse with TOKEN_PARSE to validate PHP syntax without spawning shell commands.
-            $code = @file_get_contents($filePath);
-            if ($code === false) {
-                return [
-                    'valid' => false,
-                    'errors' => ['Could not read file for syntax validation']
-                ];
-            }
             token_get_all($code, TOKEN_PARSE);
             return ['valid' => true, 'errors' => []];
         } catch (ParseError $e) {
             return [
                 'valid' => false,
-                'errors' => ["Syntax parse error: {$e->getMessage()}"]
+                'errors' => ["Syntax parse error on line {$e->getLine()}: {$e->getMessage()}"]
             ];
         } catch (Exception $e) {
             return [
@@ -723,5 +735,44 @@ class PatchApplicator {
             ];
         }
     }
-}
 
+    /** First syntax error in JavaScript code, or null when it parses or cannot be checked. */
+    private static function javascriptSyntaxError(string $code): ?string {
+        // Parsing takes about 100 bytes of memory per byte of code.
+        if (strlen($code) > 512 * 1024) {
+            return null;
+        }
+        spl_autoload_register([self::class, 'autoloadJavascriptParser']);
+        $found = null;
+        try {
+            // Browsers read a file as a classic script or as a module; report the attempt that got further.
+            foreach (['script', 'module'] as $sourceType) {
+                try {
+                    \Peast\Peast::latest($code, ['sourceType' => $sourceType])->parse();
+                    return null;
+                } catch (\Peast\Syntax\Exception $e) {
+                    if ($found === null || $e->getPosition()->getIndex() > $found->getPosition()->getIndex()) {
+                        $found = $e;
+                    }
+                }
+            }
+        } catch (Throwable $e) {
+            // The parser itself cannot run here (no mbstring, other encoding): not a syntax error.
+            echo "JavaScript not checked: {$e->getMessage()}\n";
+            return null;
+        } finally {
+            spl_autoload_unregister([self::class, 'autoloadJavascriptParser']);
+        }
+        return "JavaScript syntax error on line {$found->getPosition()->getLine()}: {$found->getMessage()}";
+    }
+
+    /** Peast, a JavaScript parser written in PHP, bundled in third-party. */
+    public static function autoloadJavascriptParser(string $class): void {
+        if (strpos($class, 'Peast\\') === 0) {
+            $file = __DIR__ . '/third-party/peast/' . str_replace('\\', '/', $class) . '.php';
+            if (is_readable($file)) {
+                require_once $file;
+            }
+        }
+    }
+}

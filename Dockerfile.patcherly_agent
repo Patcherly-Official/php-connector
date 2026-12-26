@@ -2,6 +2,8 @@ FROM php:8.2-cli
 
 WORKDIR /app
 COPY lib/ /app/lib/
+COPY third-party/ /app/third-party/
+COPY browser_errors.php /app/browser_errors.php
 COPY patcherly_agent.php /app/patcherly_agent.php
 COPY patcherly_cli.php /app/patcherly_cli.php
 COPY connector_version.php /app/connector_version.php

@@ -19,6 +19,7 @@ require_once __DIR__ . '/lib/hmac_timestamp.php';
 require_once __DIR__ . '/lib/error_event_extract.php';
 require_once __DIR__ . '/lib/http_error_detail.php';
 require_once __DIR__ . '/lib/SelfUpdate.php';
+require_once __DIR__ . '/browser_errors.php';
 
 /**
  * True when the operator pinned the API host via SERVER_URL or PATCHERLY_API_BASE.
@@ -628,6 +629,11 @@ class PHPAgent {
             $this->logOffsets[$logPath] = $currentSize;
             $this->logMtimes[$logPath] = $currentMtime;
             foreach ($newLines as $line) {
+                $browserError = PatcherlyBrowserErrors::decode((string) $line);
+                if ($browserError !== null) {
+                    $this->processError($browserError, 'browser');
+                    continue;
+                }
                 foreach ($this->splitLogOccurrences(rtrim((string) $line, "\r\n")) as $occurrence) {
                     $expanded[] = $occurrence . "\n";
                 }
@@ -1444,7 +1450,8 @@ class PHPAgent {
         }
     }
 
-    public function processError($errorContext) {
+    /** @param string $source log_monitor, or browser for a JavaScript error reported by a page (see browser_errors.php) */
+    public function processError($errorContext, string $source = 'log_monitor') {
         echo "Processing error: $errorContext\n";
         
         if ($this->isProtectionModeStandby()) {
@@ -1473,6 +1480,13 @@ class PHPAgent {
             echo "Error from excluded path skipped: $filePath\n";
             return; // Skip ingestion entirely - don't send to server
         }
+        if ($source === 'browser') {
+            $real = realpath($filePath);
+            if (substr($filePath, -3) !== '.js' || $real === false || !patcherly_shared_file_context_path_allowed($real)) {
+                echo "Browser error skipped, not a script of this site: $filePath\n";
+                return;
+            }
+        }
 
         // ingest -> analyze -> get fix (include code_language/code_framework for AI template selection)
         require_once __DIR__ . '/sanitizer.php';
@@ -1487,22 +1501,22 @@ class PHPAgent {
             'log_line' => $logLine,
             'error_type' => $severityFields['error_type'],
             'severity' => $severityFields['severity'],
-            'source' => 'log_monitor',
-            'capture_source' => 'log_monitor',
+            'source' => $source,
+            'capture_source' => $source,
         ];
         if ($this->tenantId && $this->targetId) {
             $payload['tenant_id'] = (string)$this->tenantId;
             $payload['target_id'] = (string)$this->targetId;
         }
-        $payload['code_language'] = 'php';
-        $fw = $this->detectFrameworkForIngest(is_string($filePath) ? $filePath : null);
+        $payload['code_language'] = $source === 'browser' ? 'javascript' : 'php';
+        $fw = $source === 'browser' ? null : $this->detectFrameworkForIngest(is_string($filePath) ? $filePath : null);
         if ($fw !== null) {
             $payload['code_framework'] = $fw;
         }
         $payload = patcherly_shared_enrich_ingest_payload_with_file_context(
             $payload,
             $logLine,
-            'log_monitor',
+            $source,
             $filePath
         );
         [$r1Body, $r1Code] = $this->sendSignedWithStatus('POST', PatcherlyApiPaths::NAMED_ERRORS_INGEST, $payload);

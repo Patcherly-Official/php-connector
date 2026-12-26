@@ -23,6 +23,7 @@ Standalone agent for Laravel, Symfony, CodeIgniter and custom PHP - pairs with y
 
 - **Error monitoring** - watches your PHP logs in production and reports fatal errors and uncaught exceptions, with repeats grouped into one error.
 - **AI bug fixing** - explains the cause and proposes a patch for your own code, not a generic snippet.
+- **JavaScript errors** - optional: one line in your site also catches errors in your visitors' browsers. See [JavaScript errors](https://help.patcherly.com/connectors/php/#javascript-errors).
 - **Safe apply** - after you approve, it backs up the files on your server, applies the patch, runs checks and rolls back if one fails.
 
 Prefer code review? A site can [open a GitHub pull request](https://help.patcherly.com/integrations/github-app/) with the fix instead.
