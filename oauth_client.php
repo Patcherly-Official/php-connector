@@ -148,27 +148,51 @@ if (!function_exists('patcherly_oauth_local_refresh_retries')) {
 }
 
 if (!defined('PATCHERLY_OAUTH_HOLD_SECONDS')) {
-    define('PATCHERLY_OAUTH_HOLD_SECONDS', 3600);
+    define('PATCHERLY_OAUTH_HOLD_SECONDS', 86400);
 }
 
-if (!function_exists('patcherly_oauth_hold')) {
+if (!function_exists('patcherly_oauth_on_hold')) {
     /**
-     * Stop calling the API with this refresh token for an hour: the API refused
-     * it (revoked, expired) or the site is disabled. Pairing again writes a new
-     * token, so it ends the hold at once. In memory, per process.
+     * Whether calls with these credentials are stopped (see patcherly_oauth_stop_calls).
      *
-     * @param bool $start true starts the hold, false only asks
-     * @return bool Whether the token is on hold
+     * @param array<string,mixed> $creds
+     * @param bool $start true starts the hold in memory, false only asks
      */
-    function patcherly_oauth_hold(?string $refreshToken, bool $start = false): bool
+    function patcherly_oauth_on_hold(array $creds, bool $start = false): bool
     {
         static $heldToken = null;
         static $until = 0;
+        $token = $creds['refresh_token'] ?? null;
         if ($start) {
-            $heldToken = $refreshToken;
+            $heldToken = $token;
             $until = time() + (int) PATCHERLY_OAUTH_HOLD_SECONDS;
         }
-        return $refreshToken !== null && $refreshToken === $heldToken && time() < $until;
+        return !empty($creds['pairing_ended']) || ($token !== null && $token === $heldToken && time() < $until);
+    }
+}
+
+if (!function_exists('patcherly_oauth_stop_calls')) {
+    /**
+     * The API refused this refresh token, or said that the site is disconnected or disabled.
+     *
+     * $resume 'pairing': no more calls until the site is paired again. Saved next to the
+     * tokens, so it survives a restart; a new pairing writes a new file.
+     * Anything else ('enable'): check again in a day, or after a restart.
+     */
+    function patcherly_oauth_stop_calls(PatcherlyCredentialStore $store, ?string $refreshToken, ?string $resume): void
+    {
+        patcherly_oauth_on_hold(['refresh_token' => $refreshToken], true);
+        if ($resume !== 'pairing') {
+            return;
+        }
+        try {
+            $creds = $store->load();
+            if ($creds !== null && ($creds['refresh_token'] ?? null) === $refreshToken) {
+                $store->save(['pairing_ended' => true] + $creds);
+            }
+        } catch (\Throwable $e) {
+            // File not writable: the hold in memory stays.
+        }
     }
 }
 
@@ -226,6 +250,7 @@ if (!function_exists('patcherly_oauth_refresh_token')) {
         if ($status !== 200) {
             $ex = new RuntimeException('Refresh failed (HTTP ' . $status . '): ' . json_encode($body));
             $ex->refreshClass = patcherly_oauth_classify_refresh_failure($status, $body, null);
+            $ex->answer = $body;
             throw $ex;
         }
         return patcherly_oauth_add_expires_at($body);
@@ -380,6 +405,12 @@ if (!function_exists('patcherly_oauth_ensure_fresh_token')) {
         if ($creds === null) {
             throw new RuntimeException('No credentials. Run `patcherly login` to authorize this connector.');
         }
+        if (patcherly_oauth_on_hold($creds)) {
+            $why = !empty($creds['pairing_ended'])
+                ? 'the site was disconnected'
+                : 'the last sign-in was refused or the site is disabled';
+            throw new RuntimeException("Patcherly calls are stopped: $why.");
+        }
         if (!$store->isExpired($creds)) {
             return $creds;
         }
@@ -407,14 +438,17 @@ if (!function_exists('patcherly_oauth_ensure_fresh_token')) {
                     ? $e->refreshClass
                     : patcherly_oauth_classify_refresh_failure(null, null, $e->getMessage());
                 if ($klass === 'auth_death') {
-                    patcherly_oauth_hold($refresh, true);
-                    patcherly_oauth_signal_disconnect_best_effort(
-                        $apiBase,
-                        $clientId,
-                        $refresh,
-                        is_string($creds['access_token'] ?? null) ? $creds['access_token'] : null,
-                        'auth_failure'
-                    );
+                    $answer = $e->answer ?? [];
+                    patcherly_oauth_stop_calls($store, $refresh, $answer['resume'] ?? null);
+                    if (($answer['error_description'] ?? '') !== 'site_disabled') {
+                        patcherly_oauth_signal_disconnect_best_effort(
+                            $apiBase,
+                            $clientId,
+                            $refresh,
+                            is_string($creds['access_token'] ?? null) ? $creds['access_token'] : null,
+                            'auth_failure'
+                        );
+                    }
                     throw $e;
                 }
                 if ($attempt < $max) {

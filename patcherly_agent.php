@@ -2229,8 +2229,8 @@ class PHPAgent {
         require_once __DIR__ . '/oauth_client.php';
         $creds = $this->resolveOAuthCreds();
         if (!$creds) return null;
-        if (patcherly_oauth_hold($creds['refresh_token'] ?? null)) {
-            $this->oauthCreds = null; // read the file again next time: `patcherly login` ends the hold
+        if (patcherly_oauth_on_hold($creds)) {
+            $this->oauthCreds = null; // read the file again next time: `patcherly login` ends the stop
             return null;
         }
         $expiresAt = $creds['expires_at'] ?? null;
@@ -2846,9 +2846,19 @@ class PHPAgent {
         $respHeaders = [];
         $httpCode = 0;
         $body = $this->sendGet($url, $reqHeaders, $respHeaders, $httpCode);
-        if ($httpCode === 401 && strpos((string) $body, 'site_disabled') !== false) {
-            patcherly_oauth_hold($this->oauthCreds['refresh_token'] ?? null, true);
-            error_log('[patcherly] This site is disabled in Patcherly. Checking again in an hour.');
+        $answer = $httpCode === 401 ? json_decode((string) $body, true) : null;
+        if (is_array($answer) && ($answer['detail'] ?? '') === 'site_disabled') {
+            $resume = $answer['resume'] ?? null;
+            require_once __DIR__ . '/credential_store.php';
+            patcherly_oauth_stop_calls(
+                new PatcherlyCredentialStore($this->oauthCredFile),
+                $this->oauthCreds['refresh_token'] ?? null,
+                $resume
+            );
+            $this->oauthCreds = null;
+            error_log($resume === 'pairing'
+                ? '[patcherly] This site was disconnected from Patcherly. No more calls until you run `patcherly login`.'
+                : '[patcherly] This site is disabled in Patcherly. Checking again in a day. After you enable it, restart the agent to resume at once.');
             return;
         }
         if ($body === false || $httpCode !== 200) {
