@@ -170,7 +170,16 @@ function patcherly_extract_error_events(array $lines, bool $holdIncomplete = tru
         }
     };
 
-    foreach ($lines as $raw) {
+    // The message of an uncaught PHP exception can have several lines; it ends with " in path:line".
+    $messageOpen = static function () use (&$current): bool {
+        $text = implode('', $current);
+        return count($current) < 20 && preg_match('/\bPHP Fatal error:\s+Uncaught /', $text) === 1 && preg_match('/ in \S.*:\d+\s*$/m', $text) !== 1;
+    };
+    // "Next X: ..." after a blank line: the exception that a PHP exception was the cause of.
+    $chained = '/^Next [\w\\\\]+(?::| in )/';
+
+    $lines = array_values($lines);
+    foreach ($lines as $i => $raw) {
         $line = (string) $raw;
         if ($line !== '' && substr($line, -1) !== "\n") {
             $line .= "\n";
@@ -191,6 +200,8 @@ function patcherly_extract_error_events(array $lines, bool $holdIncomplete = tru
             || preg_match('/^[\s^~]+$/', rtrim($line, "\r\n")) === 1
             || ($stripped !== '' && preg_match('/^[\^~]+$/', $stripped) === 1)
             || str_starts_with($stripped, 'raise ')
+            || preg_match($chained, $stripped !== '' ? $stripped : (string) ($lines[$i + 1] ?? '')) === 1
+            || (preg_match('/^\[\d/', $line) !== 1 && $messageOpen())
         );
         if (preg_match($startOrCont, $line) === 1 || $isContinuation) {
             $current[] = $line;

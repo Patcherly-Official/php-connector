@@ -12,8 +12,10 @@
  *
  * Every HTML page then loads a small script that reports uncaught errors to the same page
  * address. A report is not trusted: the token proves it came from a page of this site, and
- * the file, line and column must exist in a readable script under the document root. What
- * passes is written to the PHP error log, where the agent picks it up.
+ * the file, line and column must exist in a readable script under the document root, with the
+ * content the browser ran. What passes is written to the PHP error log, where the agent picks
+ * it up. Scripts with a reported error get their file time in the address, so a fix reaches
+ * visitors whose browser kept the old copy.
  */
 
 declare(strict_types=1);
@@ -31,6 +33,8 @@ final class PatcherlyBrowserErrors
     /** Different errors accepted per hour: for the whole site, and from one visitor. */
     private const PER_HOUR = 30;
     private const PER_VISITOR = 10;
+    /** Scripts that keep the file time in their address. */
+    private const MAX_FOLLOWED = 200;
     /** A longer line means a compressed file: a patch there would be unreadable. */
     private const MAX_LINE = 1000;
     private const MAX_FILE = 2097152;
@@ -64,11 +68,14 @@ final class PatcherlyBrowserErrors
         }
     }
 
-    /** Output callback: puts the script tag first in <head>, and leaves everything else as it is. */
+    /** Output callback: puts the script tag first in <head>, and the file time in reported scripts. */
     public static function addScriptToPage(string $html): string
     {
-        static $done = false;
-        if ($done || stripos($html, '<head') === false) {
+        static $isPage = false;
+        if ($isPage) {
+            return self::refreshReportedScripts($html); // The rest of a page sent in parts.
+        }
+        if (stripos($html, '<head') === false) {
             return $html;
         }
         foreach (array_merge(headers_list(), ['content-type: ' . ini_get('default_mimetype')]) as $header) {
@@ -87,8 +94,63 @@ final class PatcherlyBrowserErrors
         $src = self::requestPath() . '?' . self::PARAM . '=js';
         $tag = '<script src="' . htmlspecialchars($src, ENT_QUOTES) . '"></script>';
         $out = preg_replace('/<head(?:\s[^>]*)?>/i', '$0' . addcslashes($tag, '\\$'), $html, 1, $count);
-        $done = $count === 1;
-        return $done && is_string($out) ? $out : $html;
+        if ($count !== 1 || !is_string($out)) {
+            return $html;
+        }
+        $isPage = true;
+        return self::refreshReportedScripts($out);
+    }
+
+    private static function refreshReportedScripts(string $html): string
+    {
+        try {
+            $files = self::state(static function (array &$state): array {
+                return $state['files'] ?? [];
+            });
+        } catch (\Throwable $e) {
+            return $html; // No list: the page stays as it is.
+        }
+        return $files === [] ? $html : self::addFileTimes(
+            $html,
+            $files,
+            (string) ($_SERVER['DOCUMENT_ROOT'] ?? ''),
+            (string) ($_SERVER['HTTP_HOST'] ?? ''),
+            self::requestPath()
+        );
+    }
+
+    /**
+     * Browsers keep a script for as long as its address stays the same. The address of the
+     * scripts in $files gets the file time, so it changes with the file.
+     *
+     * @param array<string,int> $files script paths as keys
+     */
+    public static function addFileTimes(string $html, array $files, string $documentRoot, string $host, string $page): string
+    {
+        $out = preg_replace_callback(
+            '~(<script\b[^>]*?\ssrc\s*=\s*)(["\'])([^"\']+)\2~i',
+            static function (array $m) use ($files, $documentRoot, $host, $page): string {
+                $url = trim(html_entity_decode($m[3], ENT_QUOTES));
+                if (preg_match('~^(?:https?:)?//~i', $url)) {
+                    $full = $url;
+                } else {
+                    $path = ($url[0] === '/' ? '' : substr($page, 0, (int) strrpos($page, '/') + 1)) . $url;
+                    do { // As the browser does: the folders of a page address may not exist on disk.
+                        $path = (string) preg_replace('~/(?!\.\./)[^/?#]+/\.\./~', '/', $path, -1, $steps);
+                    } while ($steps > 0);
+                    $full = "http://{$host}{$path}";
+                }
+                $file = self::scriptUrlToPath($full, $documentRoot, $host);
+                if ($file === null || !isset($files[$file])) {
+                    return $m[0];
+                }
+                [$address, $hash] = explode('#', $url, 2) + [1 => null];
+                $address .= (strpos($address, '?') === false ? '?' : '&') . 'patcherly=' . (int) @filemtime($file);
+                return $m[1] . $m[2] . htmlspecialchars($address . ($hash === null ? '' : "#{$hash}"), ENT_QUOTES) . $m[2];
+            },
+            $html
+        );
+        return is_string($out) ? $out : $html;
     }
 
     private static function sendScript(): void
@@ -121,31 +183,41 @@ final class PatcherlyBrowserErrors
         $root = (string) ($_SERVER['DOCUMENT_ROOT'] ?? '');
         $error = self::toLogLine($report, $root, (string) ($_SERVER['HTTP_HOST'] ?? ''));
         if ($error === null
-            || !self::withinLimits($error['file'] . ':' . $error['line'], (string) ($_SERVER['REMOTE_ADDR'] ?? ''))) {
+            || !self::withinLimits($error['key'], (string) ($_SERVER['REMOTE_ADDR'] ?? ''))) {
             return;
         }
-        error_log(self::encode($error['log_line']));
+        error_log(self::encode($error['log_line'], time()));
+        self::state(static function (array &$state) use ($error): void {
+            if (count($state['files'] ?? []) < self::MAX_FOLLOWED) {
+                $state['files'][$error['file']] = 1;
+            }
+        });
     }
 
     /** One short line, so that no log format can cut or escape it. */
-    public static function encode(string $logLine): string
+    public static function encode(string $logLine, int $time): string
     {
         $rows = explode("\n", $logLine);
         do {
-            $line = self::LOG_MARKER . ' ' . base64_encode((string) gzdeflate(implode("\n", $rows), 9));
+            $line = self::LOG_MARKER . " {$time} " . base64_encode((string) gzdeflate(implode("\n", $rows), 9));
         } while (strlen($line) > self::MAX_LOG_BYTES && count($rows) > 2 && array_pop($rows) !== null);
         return $line;
     }
 
-    /** The error in a line of the PHP error log, or null when the line is something else. */
-    public static function decode(string $line): ?string
+    /**
+     * The error in a line of the PHP error log and when it was reported, or null when the
+     * line is something else.
+     *
+     * @return array{0:string, 1:int}|null
+     */
+    public static function decode(string $line): ?array
     {
         $at = strpos($line, self::LOG_MARKER);
-        if ($at === false || !preg_match('~\G ([A-Za-z0-9+/]+=*)~', $line, $m, 0, $at + strlen(self::LOG_MARKER))) {
+        if ($at === false || !preg_match('~\G (\d{1,12}) ([A-Za-z0-9+/]+=*)~', $line, $m, 0, $at + strlen(self::LOG_MARKER))) {
             return null;
         }
-        $text = @gzinflate((string) base64_decode($m[1], true), 16384);
-        return is_string($text) && strpos($text, 'Uncaught ') === 0 ? $text : null;
+        $text = @gzinflate((string) base64_decode($m[2], true), 16384);
+        return is_string($text) && strpos($text, 'Uncaught ') === 0 ? [$text, (int) $m[1]] : null;
     }
 
     /** Signed day stamp, the same for every visitor of that day. */
@@ -166,14 +238,20 @@ final class PatcherlyBrowserErrors
         return $age >= 0 && $age <= self::TOKEN_DAYS && hash_equals(self::token($day), $token);
     }
 
-    /** Disk path of a script served from the document root, or null. */
+    /** Disk path of a readable script served from the document root, or null. */
     public static function scriptUrlToPath(string $url, string $documentRoot, string $host): ?string
+    {
+        $path = rawurldecode((string) parse_url($url, PHP_URL_PATH));
+        return substr($path, -3) === '.js' && substr($path, -7) !== '.min.js'
+            ? self::urlToPath($url, $documentRoot, $host)
+            : null;
+    }
+
+    /** Disk path of a file served from the document root, or null. */
+    private static function urlToPath(string $url, string $documentRoot, string $host): ?string
     {
         $parts = parse_url($url);
         $path = is_array($parts) ? rawurldecode((string) ($parts['path'] ?? '')) : '';
-        if (substr($path, -3) !== '.js' || substr($path, -7) === '.min.js') {
-            return null;
-        }
         $from = strtolower((string) ($parts['host'] ?? '') . (isset($parts['port']) ? ':' . $parts['port'] : ''));
         $root = realpath($documentRoot);
         if ($from !== strtolower($host) || $documentRoot === '' || $root === false) {
@@ -206,8 +284,8 @@ final class PatcherlyBrowserErrors
      * Log line for a browser report, or null when no readable script of this site is behind it.
      * Same rules as patcherly_browser_error_to_log_line() in the WordPress connector.
      *
-     * @param array<string,mixed> $report name, message, stack, url, line, column
-     * @return array{log_line:string, file:string, line:int}|null
+     * @param array<string,mixed> $report name, message, stack, url, line, column, files, failed
+     * @return array{log_line:string, file:string, line:int, key:string}|null
      */
     public static function toLogLine(array $report, string $documentRoot, string $host): ?array
     {
@@ -215,6 +293,7 @@ final class PatcherlyBrowserErrors
             $value = is_scalar($report[$key] ?? null) ? substr((string) $report[$key], 0, $max) : '';
             return (string) preg_replace('/[^\x20-\x7E\n\x{A0}-\x{10FFFF}]+/u', ' ', (string) @iconv('UTF-8', 'UTF-8//IGNORE', $value));
         };
+        $checksums = (array) json_decode($text('files', 6000), true);
         $frames = [];
         $found = null;
         $stack = array_slice(explode("\n", $text('stack', 8000)), 0, 30);
@@ -231,7 +310,11 @@ final class PatcherlyBrowserErrors
             $name = trim((string) preg_replace('/[^\w$.<>\[\] ]+/', '', substr($m[1], 0, 80)));
             $name = $name !== '' ? $name : '<anonymous>';
             $file = self::scriptUrlToPath($m[2], $documentRoot, $host);
-            if ($file !== null && self::locationExists($file, (int) $m[3], (int) $m[4])) {
+            $checksum = $checksums[$m[2]] ?? null;
+            if ($file !== null && ($checksum !== null || $found === null) && $checksum !== hash_file('crc32b', $file)) {
+                return null;
+            }
+            if ($file !== null && $checksum !== null && self::locationExists($file, (int) $m[3], (int) $m[4])) {
                 $found = $found ?? ['file' => $file, 'line' => (int) $m[3]];
                 $frames[] = "    at {$name} ({$file}:{$m[3]}:{$m[4]})";
             } else {
@@ -247,7 +330,28 @@ final class PatcherlyBrowserErrors
         // Addresses in a message can carry a visitor's query string.
         $message = (string) preg_replace('~(https?://[^\s?#]+)[?#]\S*~', '$1', $text('message', 300));
         $message = trim((string) preg_replace('/\s+/', ' ', $message));
-        $found['log_line'] = "Uncaught {$type}: {$message}\n" . implode("\n", array_slice($frames, 0, 15));
+        $found['key'] = $found['file'] . ':' . $found['line'];
+        $cause = '';
+        $missing = self::missingName($message);
+        if ($missing !== '') {
+            $failed = [];
+            foreach (array_slice(explode("\n", $text('failed', 3000)), 0, 10) as $url) {
+                if (self::urlToPath($url, $documentRoot, $host) !== null) {
+                    return null; // The file is there: this visitor's connection or blocker, nothing to fix.
+                }
+                $parts = parse_url($url);
+                if (is_array($parts) && isset($parts['host'])) {
+                    $failed[] = substr((string) preg_replace('~[^\w./-]+~', '', $parts['host'] . ($parts['path'] ?? '')), 0, 120);
+                }
+            }
+            if ($failed !== []) {
+                // One line the API groups by: every file that needs the name has the same cause.
+                $cause = "Missing on this page: {$missing}. Scripts that did not load: "
+                    . implode(', ', array_slice(array_unique($failed), 0, 3)) . "\n";
+                $found['key'] = 'missing:' . $missing;
+            }
+        }
+        $found['log_line'] = "Uncaught {$type}: {$message}\n" . $cause . implode("\n", array_slice($frames, 0, 15));
 
         // A path inside the message must not redirect the report to another file.
         require_once __DIR__ . '/lib/file_context_reader.php';
@@ -256,14 +360,25 @@ final class PatcherlyBrowserErrors
             : null;
     }
 
-    /** Once per file and line per hour, with a cap for one visitor and for the site. */
-    public static function withinLimits(string $location, string $visitor): bool
+    /** Name a "not defined" or "not a function" message says is missing, in every browser's wording, or ''. */
+    private static function missingName(string $message): string
     {
-        return (bool) self::state(static function (array &$state) use ($location, $visitor): bool {
+        $message = str_replace("\u{2026}", '...', $message);
+        if (!preg_match("/^(?:(\S{1,80}) is not (?:defined|a function)\b|Can't find variable: (\S{1,80}))/", $message, $m)) {
+            return '';
+        }
+        $name = (string) preg_replace('/[^\w$.()\[\]-]+/', '', end($m));
+        return in_array($name, ['', 'undefined', 'null'], true) ? '' : $name;
+    }
+
+    /** Once per place (or missing name) per hour, with a cap for one visitor and for the site. */
+    public static function withinLimits(string $key, string $visitor): bool
+    {
+        return (bool) self::state(static function (array &$state) use ($key, $visitor): bool {
             if (($state['until'] ?? 0) <= time()) {
-                $state = ['secret' => $state['secret'], 'until' => time() + 3600, 'seen' => [], 'visitors' => []];
+                $state = ['until' => time() + 3600, 'seen' => [], 'visitors' => []] + $state;
             }
-            $seenKey = md5($location);
+            $seenKey = md5($key);
             $visitorKey = substr(hash_hmac('sha256', $visitor, $state['secret']), 0, 16);
             $fromVisitor = $state['visitors'][$visitorKey] ?? 0;
             if (isset($state['seen'][$seenKey])
@@ -278,7 +393,7 @@ final class PatcherlyBrowserErrors
     }
 
     /**
-     * Run $use on the site's small state file (token secret and counters), locked, and save changes.
+     * Run $use on the site's small state file (token secret, counters, reported scripts), locked, and save changes.
      *
      * @return mixed
      */

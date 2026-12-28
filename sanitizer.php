@@ -49,7 +49,8 @@ class Sanitizer
     private const SENSITIVE_PATTERNS = [
         // Key and value may be quoted and joined by "=", ":" or "=>" (array, JSON, YAML).
         // API keys and tokens
-        '/["\']([A-Za-z0-9_-]{32,})["\']/' => 'API_KEY_REDACTED',
+        // Long strings, but not long names: words of one case joined by "_" (see the Python connector).
+        '/["\'](?!_?(?:[a-z]+(?:_[a-z]+)+|[A-Z]+(?:_[A-Z]+)+)["\'])([A-Za-z0-9_-]{32,})["\']/' => 'API_KEY_REDACTED',
         '/api[_-]?key["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'API_KEY_REDACTED',
         '/secret[_-]?key["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'SECRET_KEY_REDACTED',
         '/access[_-]?token["\']?\s*(?:=>|[=:])\s*["\']([^"\']+)["\']/i' => 'ACCESS_TOKEN_REDACTED',

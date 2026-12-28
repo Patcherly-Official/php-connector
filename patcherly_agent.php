@@ -152,16 +152,23 @@ class PHPAgent {
     private $logFile = 'logs/error.log';
     /** @var string[] All server-provided log paths (custom first, then preset). */
     private $serverLogPaths = [];
-    /** @var array<string,int> Byte offsets keyed by monitored path. */
-    private $logOffsets = [];
-    /** @var array<string,float> mtime keyed by monitored path. */
-    private $logMtimes = [];
+    /** Read at most this much of a log per poll; the rest follows on the next one. */
+    private const LOG_READ_LIMIT = 8 * 1024 * 1024;
+    /**
+     * The last bytes read are compared on the next poll: other bytes mean another file. Enough for the
+     * date above a stack trace, as an emptied log may get the very same error again.
+     */
+    private const LOG_TAIL_BYTES = 4096;
+    /** @var array<string,array{offset:int,tail:string,size:int}> Per log path: bytes read, the last of them, size seen last. */
+    private $logPositions = [];
     /** @var array<string,array> Incomplete-block carry state per path. */
     private $logCarryByPath = [];
     private $idsPath;
     private $tenantId = null;
     private $targetId = null;
     private $queuePath;
+    /** @var bool */
+    private $logReadinessInflight = false;
     private $backupManager;
     private $patchApplicator;
     private $queueManager;
@@ -583,6 +590,49 @@ class PHPAgent {
     }
 
     /**
+     * Complete lines written to $logPath since the last call. Same rules as the Node.js and Python agents.
+     *
+     * The first look at a log starts at its end: old errors are not sent. A last line that is still
+     * being written waits, unless the log did not grow since the last call.
+     *
+     * @return list<string>
+     */
+    private function readNewLogLines(string $logPath): array {
+        clearstatcache(true, $logPath);
+        if (!file_exists($logPath)) {
+            // Normal for unused presets. When the log appears, all of it is new.
+            $this->logPositions[$logPath] = ['offset' => 0, 'tail' => '', 'size' => 0];
+            return [];
+        }
+        $handle = is_file($logPath) ? @fopen($logPath, 'rb') : false;
+        if ($handle === false) {
+            error_log("Patcherly: cannot read {$logPath}; skipping iteration");
+            return [];
+        }
+        $size = (int) fstat($handle)['size'];
+        $position = $this->logPositions[$logPath] ?? ['offset' => $size, 'tail' => '', 'size' => $size];
+        $offset = $position['offset'];
+        $tail = $position['tail'];
+        if ($size < $offset || ($tail !== '' && stream_get_contents($handle, strlen($tail), $offset - strlen($tail)) !== $tail)) {
+            $offset = 0; // truncated, or another file took its place
+            unset($this->logCarryByPath[$logPath]);
+        }
+        $limit = min($size - $offset, self::LOG_READ_LIMIT);
+        $data = $limit > 0 ? (string) stream_get_contents($handle, $limit, $offset) : '';
+        $end = strrpos($data, "\n");
+        $settled = $position['size'] === $size || strlen($data) === self::LOG_READ_LIMIT;
+        if ($end !== false || !$settled) {
+            $data = $end === false ? '' : substr($data, 0, $end + 1);
+        }
+        $offset += strlen($data);
+        $tailLength = min($offset, self::LOG_TAIL_BYTES);
+        $tail = $tailLength > 0 ? (string) stream_get_contents($handle, $tailLength, $offset - $tailLength) : '';
+        $this->logPositions[$logPath] = ['offset' => $offset, 'tail' => $tail, 'size' => $size];
+        fclose($handle);
+        return $data === '' ? [] : preg_split('/(?<=\n)/', $data, -1, PREG_SPLIT_NO_EMPTY);
+    }
+
+    /**
      * Poll one log file for new bytes and ingest extracted error events.
      */
     private function pollOneLogPath(string $logPath): void {
@@ -592,54 +642,16 @@ class PHPAgent {
             error_log("Patcherly: skipping invalid log path '{$logPath}': " . $e->getMessage());
             return;
         }
-        if (!isset($this->logOffsets[$logPath])) {
-            $this->logOffsets[$logPath] = file_exists($logPath) ? (int) filesize($logPath) : 0;
-            $this->logMtimes[$logPath] = file_exists($logPath) ? (float) filemtime($logPath) : 0.0;
-            $this->logCarryByPath[$logPath] = ['pending' => [], 'since' => null];
-            // First observation starts at EOF (do not replay historical file).
-            return;
-        }
-        $lastSize = (int) ($this->logOffsets[$logPath] ?? 0);
-        $lastMtime = (float) ($this->logMtimes[$logPath] ?? 0.0);
-        $currentSize = file_exists($logPath) ? (int) filesize($logPath) : 0;
-        $currentMtime = file_exists($logPath) ? (float) filemtime($logPath) : 0.0;
-        if ($currentSize < $lastSize) {
-            $lastSize = 0;
-            $this->logCarryByPath[$logPath] = ['pending' => [], 'since' => null];
-        } elseif (
-            $currentSize === $lastSize
-            && $currentMtime > $lastMtime + 1e-6
-        ) {
-            $lastSize = 0;
-            $this->logCarryByPath[$logPath] = ['pending' => [], 'since' => null];
-        }
         $expanded = [];
-        if ($currentSize > $lastSize) {
-            $handle = @fopen($logPath, 'r');
-            if ($handle === false) {
-                error_log("Patcherly: fopen failed for {$logPath}; skipping iteration");
-                return;
+        foreach ($this->readNewLogLines($logPath) as $line) {
+            $browserError = PatcherlyBrowserErrors::decode($line);
+            if ($browserError !== null) {
+                $this->processError($browserError[0], 'browser', $browserError[1]);
+                continue;
             }
-            fseek($handle, $lastSize);
-            $newLines = [];
-            while (($line = fgets($handle)) !== false) {
-                $newLines[] = $line;
+            foreach ($this->splitLogOccurrences(rtrim($line, "\r\n")) as $occurrence) {
+                $expanded[] = $occurrence . "\n";
             }
-            fclose($handle);
-            $this->logOffsets[$logPath] = $currentSize;
-            $this->logMtimes[$logPath] = $currentMtime;
-            foreach ($newLines as $line) {
-                $browserError = PatcherlyBrowserErrors::decode((string) $line);
-                if ($browserError !== null) {
-                    $this->processError($browserError, 'browser');
-                    continue;
-                }
-                foreach ($this->splitLogOccurrences(rtrim((string) $line, "\r\n")) as $occurrence) {
-                    $expanded[] = $occurrence . "\n";
-                }
-            }
-        } else {
-            $this->logMtimes[$logPath] = $currentMtime;
         }
         $carry = $this->logCarryByPath[$logPath] ?? ['pending' => [], 'since' => null];
         [$events, $carry] = patcherly_ingest_log_lines_with_carry($carry, $expanded);
@@ -671,6 +683,7 @@ class PHPAgent {
                     $this->pollOneLogPath($logPath);
                 }
             }
+            $this->drainQueue();
 
             // Approve + rolling_back discovery — capped at 30s (not every 5s log tick).
             // One combined list GET (status=approved,applying,rolling_back).
@@ -1450,8 +1463,11 @@ class PHPAgent {
         }
     }
 
-    /** @param string $source log_monitor, or browser for a JavaScript error reported by a page (see browser_errors.php) */
-    public function processError($errorContext, string $source = 'log_monitor') {
+    /**
+     * @param string   $source     log_monitor, or browser for a JavaScript error reported by a page (see browser_errors.php)
+     * @param int|null $occurredAt When a browser reported it, so the API does not take it for an error that came back after a fix
+     */
+    public function processError($errorContext, string $source = 'log_monitor', ?int $occurredAt = null) {
         echo "Processing error: $errorContext\n";
         
         if ($this->isProtectionModeStandby()) {
@@ -1512,6 +1528,9 @@ class PHPAgent {
         $fw = $source === 'browser' ? null : $this->detectFrameworkForIngest(is_string($filePath) ? $filePath : null);
         if ($fw !== null) {
             $payload['code_framework'] = $fw;
+        }
+        if ($occurredAt !== null) {
+            $payload['occurred_at'] = gmdate('Y-m-d\TH:i:s\Z', $occurredAt);
         }
         $payload = patcherly_shared_enrich_ingest_payload_with_file_context(
             $payload,
@@ -2060,6 +2079,16 @@ class PHPAgent {
                 ];
             }
 
+            // For example, the report of the first apply got lost. A new backup would hold the patched
+            // code, so a rollback needs the one made before.
+            if (!array_filter($resolved, static fn($item) => !$item[0]->isAlreadyApplied())) {
+                return [
+                    'success' => true,
+                    'message' => 'Patch already applied.',
+                    'backup_metadata' => $this->backupManager->latestBackup($errorId),
+                ];
+            }
+
             $backupErrorId = $errorId ?: 'manual_' . bin2hex(random_bytes(4));
             $backupMetadata = $this->backupManager->createBackup(
                 $backupErrorId,
@@ -2171,7 +2200,7 @@ class PHPAgent {
         curl_setopt($ch, CURLOPT_HTTPHEADER, $h);
         curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
         curl_setopt($ch, CURLOPT_POST, true);
-        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data));
+        curl_setopt($ch, CURLOPT_POSTFIELDS, json_encode($data, JSON_INVALID_UTF8_SUBSTITUTE));
         curl_setopt($ch, CURLOPT_SSL_VERIFYPEER, true);
         curl_setopt($ch, CURLOPT_SSL_VERIFYHOST, 2);
         curl_setopt($ch, CURLOPT_HEADER, true);
@@ -2333,7 +2362,7 @@ class PHPAgent {
 
     private function sendSigned($method, $path, $data = null, $headers = []) {
         $url = (strpos($path, 'http') === 0) ? $path : $this->buildApiEndpoint($path);
-        $body = ($method === 'GET') ? '' : json_encode($data ?: []);
+        $body = ($method === 'GET') ? '' : json_encode($data ?: [], JSON_INVALID_UTF8_SUBSTITUTE);
         $headers = $this->buildAuthHeaders($method, $path, $body, $headers);
         if (!isset($headers['Authorization'])) return false;
         if ($method === 'GET') return $this->sendGet($url, $headers);
@@ -2356,7 +2385,7 @@ class PHPAgent {
         if ($method === 'GET' || $emptyBody) {
             $bodyStr = '';
         } else {
-            $bodyStr = json_encode($data ?? []);
+            $bodyStr = json_encode($data ?? [], JSON_INVALID_UTF8_SUBSTITUTE);
         }
         $headers = $this->buildAuthHeaders($method, $path, $bodyStr, $headers);
         if (!isset($headers['Authorization'])) return [false, 0];
@@ -2520,7 +2549,7 @@ class PHPAgent {
         if (!$this->targetId) {
             return;
         }
-        if (!empty($this->logReadinessInflight)) {
+        if ($this->logReadinessInflight) {
             return;
         }
         $this->logReadinessInflight = true;
@@ -2706,7 +2735,7 @@ class PHPAgent {
             }
             
             // Simple glob matching
-            $regexPattern = str_replace(['**', '*', '?'], ['.*', '[^/]*', '.'], preg_quote($normalizedPattern, '/'));
+            $regexPattern = strtr(preg_quote($normalizedPattern, '/'), ['\*\*' => '.*', '\*' => '[^\/]*', '\?' => '.']);
             if (preg_match('/^' . $regexPattern . '$/', $normalizedPath) || preg_match('/^' . $regexPattern . '$/', $filePath)) {
                 return true;
             }
@@ -2820,9 +2849,6 @@ class PHPAgent {
     private function enqueue(array $payload) : void {
         $this->queueManager->enqueue($payload);
     }
-
-    /** @var array<string,bool> in-memory de-dupe of error_ids handled this run */
-    private $rolledBackSeen = [];
 
     /** @var array<string,bool> in-flight guard for dashboard-approved apply poll */
     private $approvedApplyInFlight = [];
@@ -3085,8 +3111,7 @@ class PHPAgent {
         foreach ($items as $item) {
             if (!is_array($item)) continue;
             $errorId = isset($item['id']) ? (string)$item['id'] : '';
-            if ($errorId === '' || isset($this->rolledBackSeen[$errorId])) continue;
-            $this->rolledBackSeen[$errorId] = true;
+            if ($errorId === '') continue;
 
             $backupPath = isset($item['backup_path']) ? (string)$item['backup_path'] : '';
             $success = false;
@@ -3114,7 +3139,6 @@ class PHPAgent {
             $resp = $this->sendSigned('POST', $apiPath, $payload);
             if ($resp === false || (is_int($resp) && ($resp < 200 || $resp >= 300))) {
                 error_log('Patcherly: rollback report for ' . $errorId . ' returned ' . var_export($resp, true));
-                unset($this->rolledBackSeen[$errorId]); // allow retry on next tick
             }
         }
     }

@@ -398,6 +398,18 @@ class AgentBackupManager {
         }
     }
     
+    /** The newest backup made for this error (backup_dir and files), or null. */
+    public function latestBackup($errorId) {
+        $backups = $errorId ? $this->listBackups($errorId) : [];
+        if ($backups === []) {
+            return null;
+        }
+        usort($backups, static fn($a, $b) => strcmp((string) $a['created_at'], (string) $b['created_at']));
+        $newest = end($backups);
+        $manifest = json_decode((string) file_get_contents($newest['backup_dir'] . DIRECTORY_SEPARATOR . 'manifest.json'), true);
+        return $newest + ['files' => array_keys($manifest['files'] ?? [])];
+    }
+
     /**
      * List available backups.
      * 

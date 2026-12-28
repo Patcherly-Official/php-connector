@@ -44,7 +44,7 @@ if (!function_exists('patcherly_shared_should_skip_log_line_for_ingest')) {
         ];
         $phpPrefix = "PHP\\s+(Notice|Deprecated|Warning|Strict\\s+standards|Info)\\s*:";
         $subs = ["auditor:scan", "\"kind\":\"installed-plugin\""];
-        $failureSignal = "\\b(error|exception|traceback|fatal|critical|panic|failed|failure|rejection|errno|segfault)\\b|^\\w+(Error|Exception):";
+        $failureSignal = "\\b(error|exception|traceback|fatal|critical|panic|failed|failure|rejection|errno|segfault)\\b|^\\w+(Error|Exception):|^(?!Trace\\b|\\(node:\\d+\\))[\\s\\S]*\\n[ \\t]+at\\s.*:\\d+";
         foreach ($keep as $pattern) {
             if (@preg_match('/' . str_replace('/', '\/', $pattern) . '/i', $line) === 1) {
                 return false;

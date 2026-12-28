@@ -59,6 +59,27 @@ if (!function_exists('patcherly_shared_file_context_path_allowed')) {
     }
 }
 
+if (!function_exists('patcherly_shared_own_code_location')) {
+    /**
+     * The throw site, or the nearest line of the site when a Composer package throws.
+     *
+     * @return array{0:string,1:?int}
+     */
+    function patcherly_shared_own_code_location(string $errorContext, string $path, ?int $line): array {
+        $package = '~[\\\\/]vendor[\\\\/](?:composer|[^\\\\/]+[\\\\/][^\\\\/]+)[\\\\/].*\.php$~i';
+        if (preg_match($package, $path)
+            && preg_match_all('/#\d+\s+((?:\/|[A-Za-z]:[\\\\\/])[^\s(]+?\.\w+)\((\d+)\)/', $errorContext, $frames, PREG_SET_ORDER)
+        ) {
+            foreach ($frames as $frame) {
+                if (!preg_match($package, $frame[1])) {
+                    return [$frame[1], (int) $frame[2]];
+                }
+            }
+        }
+        return [$path, $line];
+    }
+}
+
 if (!function_exists('patcherly_shared_extract_source_location')) {
     /**
      * Deepest useful (path, line) from a log/traceback fragment.
@@ -79,17 +100,18 @@ if (!function_exists('patcherly_shared_extract_source_location')) {
             $last = $matches[count($matches) - 1];
             return [$last[1], (int) $last[2]];
         }
-        // PHP fatals put the throw site in "in /path:line" before #0..#N caller frames.
-        // Prefer that site over #0 (often the router), or AI gets the wrong file snapshot.
-        if (preg_match_all(
-            '/\bin\s+((?:\/|[A-Za-z]:[\\\\\/])[^\s:]+?\.\w+)(?::(\d+)|\s+on line\s+(\d+))/i',
-            $errorContext,
-            $matches,
-            PREG_SET_ORDER
-        ) && $matches) {
-            $first = $matches[0];
-            $line = $first[2] !== '' ? $first[2] : ($first[3] ?? '');
-            return [$first[1], $line !== '' ? (int) $line : null];
+        // PHP fatals name the throw site in "thrown in", or in "in /path:line" (Laravel:
+        // "[object] (Type(code: 0): ... at /path:line)") before #0..#N caller
+        // frames. Prefer that site over #0 (often the router), or AI gets the wrong file snapshot.
+        $site = '\s+((?:\/|[A-Za-z]:[\\\\\/])[^\s:]+?\.\w+)(?::(\d+)|\s+on line\s+(\d+))/i';
+        if (preg_match_all('/\bthrown\s+in' . $site, $errorContext, $matches, PREG_SET_ORDER)) {
+            $throw = $matches[count($matches) - 1];
+        } elseif (!preg_match('/(?:\bin|\[object\] \(.*? at)' . $site, $errorContext, $throw)) {
+            $throw = null;
+        }
+        if ($throw !== null) {
+            $line = $throw[2] !== '' ? $throw[2] : ($throw[3] ?? '');
+            return patcherly_shared_own_code_location($errorContext, $throw[1], $line !== '' ? (int) $line : null);
         }
         if (preg_match_all(
             '/#(\d+)\s+((?:\/|[A-Za-z]:[\\\\\/])[^\s(]+?\.\w+)\((\d+)\)/',
@@ -165,7 +187,7 @@ if (!function_exists('patcherly_shared_read_file_context_excerpt')) {
         if ($filePath === '') {
             return null;
         }
-        $contextLines = max(1, min(500, $contextLines));
+        $contextLines = max(1, min(5000, $contextLines));
         $realPath = realpath($filePath);
         if ($realPath === false || !is_file($realPath)) {
             return null;
@@ -187,6 +209,10 @@ if (!function_exists('patcherly_shared_read_file_context_excerpt')) {
         }
         $extractedLines = array_slice($lines, $startLine - 1, $endLine - $startLine + 1);
         $content = implode("\n", $extractedLines);
+        // The API refuses excerpts over 128 KB.
+        if (strlen($content) > 120000 && $contextLines > 50 && $lineNumber > 0) {
+            return patcherly_shared_read_file_context_excerpt($filePath, $lineNumber, max(50, intdiv($contextLines, 10)));
+        }
         $result = \Patcherly\Connector\Sanitizer::sanitizeSensitiveData($content);
         return [
             'content' => $result['sanitized_content'],
@@ -223,7 +249,38 @@ if (!function_exists('patcherly_shared_build_ingest_file_context')) {
             return null;
         }
         $excerpt['capture_source'] = $captureSource;
+        $related = $captureSource === 'browser'
+            ? patcherly_shared_related_script_excerpts($logLine, $filePath, $contextLines)
+            : [];
+        if ($related !== []) {
+            $excerpt['related'] = $related;
+        }
         return $excerpt;
+    }
+}
+
+if (!function_exists('patcherly_shared_related_script_excerpts')) {
+    /**
+     * Excerpts of the other scripts in a browser's stack trace. The analysis reads three
+     * files at most: the failing one and two more.
+     *
+     * @return list<array<string,mixed>>
+     */
+    function patcherly_shared_related_script_excerpts(string $logLine, string $primaryPath, int $contextLines): array {
+        $excerpts = [];
+        $seen = [$primaryPath => true];
+        preg_match_all('/\(((?:\/|[A-Za-z]:[\\\\\/])[^\s()]+?\.js):(\d+):\d+\)/', $logLine, $frames, PREG_SET_ORDER);
+        foreach ($frames as [, $path, $line]) {
+            if (isset($seen[$path]) || count($excerpts) === 2) {
+                continue;
+            }
+            $seen[$path] = true;
+            $excerpt = patcherly_shared_read_file_context_excerpt($path, (int) $line, $contextLines);
+            if ($excerpt !== null) {
+                $excerpts[] = $excerpt;
+            }
+        }
+        return $excerpts;
     }
 }
 
@@ -240,7 +297,9 @@ if (!function_exists('patcherly_shared_enrich_ingest_payload_with_file_context')
             $logLine,
             $captureSource,
             $filePath,
-            $lineNumber
+            $lineNumber,
+            // A script's bug is often far from the line that throws, and scripts are short: send it whole.
+            $captureSource === 'browser' ? 5000 : 50
         );
         if ($ctx !== null) {
             $payload['ingest_file_context'] = $ctx;

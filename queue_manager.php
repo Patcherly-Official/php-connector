@@ -80,17 +80,19 @@ class QueueManager {
         if (empty($payload['idempotency_key'])) {
             $payload['idempotency_key'] = $this->uuidv4();
         }
+        // A log line in another encoding (ISO-8859-1) must not make the whole entry empty.
+        $entry = json_encode($payload, JSON_INVALID_UTF8_SUBSTITUTE);
         try {
             // Acquire lock
             $lockHandle = fopen($this->lockPath, 'c+');
             if (!$lockHandle || !flock($lockHandle, LOCK_EX | LOCK_NB)) {
                 // Lock held, try to append without lock (fallback)
-                if (file_put_contents($this->queuePath, json_encode($payload) . "\n", FILE_APPEND | LOCK_EX) === false) {
+                if (file_put_contents($this->queuePath, $entry . "\n", FILE_APPEND | LOCK_EX) === false) {
                     // Disk full?
                     $lastError = error_get_last();
                     if ($lastError && (strpos($lastError['message'] ?? '', 'disk') !== false || 
                         strpos($lastError['message'] ?? '', 'No space') !== false)) {
-                        $this->moveToDLQ(json_encode($payload));
+                        $this->moveToDLQ($entry);
                     }
                 }
                 if ($lockHandle) fclose($lockHandle);
@@ -133,7 +135,7 @@ class QueueManager {
             }
             
             // Append new payload
-            $queueLines[] = json_encode($payload);
+            $queueLines[] = $entry;
             
             // Write queue back
             file_put_contents($this->queuePath, implode("\n", $queueLines) . "\n");
@@ -146,7 +148,7 @@ class QueueManager {
             // Disk full or other error
             if (strpos($e->getMessage(), 'disk') !== false || strpos($e->getMessage(), 'No space') !== false) {
                 echo "Disk full, moving to dead letter queue\n";
-                $this->moveToDLQ(json_encode($payload));
+                $this->moveToDLQ($entry);
             } else {
                 echo "Failed writing queue file: {$e->getMessage()}\n";
             }
