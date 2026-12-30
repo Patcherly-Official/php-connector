@@ -332,7 +332,8 @@ final class PatcherlyBrowserErrors
         $message = trim((string) preg_replace('/\s+/', ' ', $message));
         $found['key'] = $found['file'] . ':' . $found['line'];
         $cause = '';
-        $missing = self::missingName($message);
+        require_once __DIR__ . '/lib/script_loaders.php';
+        $missing = patcherly_browser_error_missing_name($message);
         if ($missing !== '') {
             $failed = [];
             foreach (array_slice(explode("\n", $text('failed', 3000)), 0, 10) as $url) {
@@ -341,7 +342,7 @@ final class PatcherlyBrowserErrors
                 }
                 $parts = parse_url($url);
                 if (is_array($parts) && isset($parts['host'])) {
-                    $failed[] = substr((string) preg_replace('~[^\w./-]+~', '', $parts['host'] . ($parts['path'] ?? '')), 0, 120);
+                    $failed[] = substr((string) preg_replace('~[^\w./@-]+~', '', $parts['host'] . ($parts['path'] ?? '')), 0, 120);
                 }
             }
             if ($failed !== []) {
@@ -358,17 +359,6 @@ final class PatcherlyBrowserErrors
         return patcherly_shared_extract_source_location($found['log_line']) === [$found['file'], $found['line']]
             ? $found
             : null;
-    }
-
-    /** Name a "not defined" or "not a function" message says is missing, in every browser's wording, or ''. */
-    private static function missingName(string $message): string
-    {
-        $message = str_replace("\u{2026}", '...', $message);
-        if (!preg_match("/^(?:(\S{1,80}) is not (?:defined|a function)\b|Can't find variable: (\S{1,80}))/", $message, $m)) {
-            return '';
-        }
-        $name = (string) preg_replace('/[^\w$.()\[\]-]+/', '', end($m));
-        return in_array($name, ['', 'undefined', 'null'], true) ? '' : $name;
     }
 
     /** Once per place (or missing name) per hour, with a cap for one visitor and for the site. */

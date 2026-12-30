@@ -261,8 +261,9 @@ if (!function_exists('patcherly_shared_build_ingest_file_context')) {
 
 if (!function_exists('patcherly_shared_related_script_excerpts')) {
     /**
-     * Excerpts of the other scripts in a browser's stack trace. The analysis reads three
-     * files at most: the failing one and two more.
+     * Excerpts of the other files behind a browser error: for a missing name the PHP code that
+     * loads the scripts, then the scripts of the stack trace. The analysis reads three files at
+     * most: the failing one and two more.
      *
      * @return list<array<string,mixed>>
      */
@@ -270,7 +271,14 @@ if (!function_exists('patcherly_shared_related_script_excerpts')) {
         $excerpts = [];
         $seen = [$primaryPath => true];
         preg_match_all('/\(((?:\/|[A-Za-z]:[\\\\\/])[^\s()]+?\.js):(\d+):\d+\)/', $logLine, $frames, PREG_SET_ORDER);
-        foreach ($frames as [, $path, $line]) {
+        $roots = array_filter(patcherly_shared_file_context_allowed_roots(), static function (string $root) use ($primaryPath): bool {
+            return patcherly_shared_path_is_within((string) realpath($primaryPath), $root);
+        });
+        require_once __DIR__ . '/script_loaders.php';
+        $loaders = array_map(static function (array $loader): array {
+            return ['', $loader[0], $loader[1]];
+        }, patcherly_find_script_loaders($logLine, $primaryPath, array_values($roots)));
+        foreach (array_merge($loaders, $frames) as [, $path, $line]) {
             if (isset($seen[$path]) || count($excerpts) === 2) {
                 continue;
             }
